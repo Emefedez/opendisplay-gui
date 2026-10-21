@@ -87,13 +87,31 @@ ES.update({
     "Left of it": "A su izquierda", "Right of it": "A su derecha", "Above it": "Encima", "Below it": "Debajo",
     "aligned to the top": "alineada arriba", "aligned to the bottom": "alineada abajo", "centred": "centrada",
     "aligned left": "alineada a la izquierda", "aligned right": "alineada a la derecha",
-    "Automatic (USB, Wi-Fi if it drops)": "Automática (USB, y Wi-Fi si se cae)", "USB only": "Solo USB",
+    "Automatic: USB first, Wi-Fi if it drops": "Automática: primero USB, Wi-Fi si se cae",
+    "Automatic: Wi-Fi first, USB if it drops": "Automática: primero Wi-Fi, USB si se cae", "USB only": "Solo USB",
+    "USB-C ports": "Puertos USB-C",
+    "Switch to the other connection when one keeps dropping":
+        "Cambiar a la otra conexión cuando una se cae continuamente",
+    "On: after a drop it reconnects over the other connection first, and starts on Wi-Fi if USB has been flapping. "
+    "Off: it always retries your first choice first.":
+        "Activado: tras un corte reconecta primero por la otra conexión, y empieza por Wi-Fi si el USB se ha estado "
+        "cayendo. Desactivado: siempre reintenta primero tu opción preferida.", "Back (hinge)": "Atrás (bisagra)", "Front": "Delante",
+    "Click a USB-C port to switch it between USB 3 and USB 2 only. Plugged straight into a normal port, the iPad "
+    "reconnects every few seconds; on a USB 2 only port (or through a USB 2 hub) it stays connected.":
+        "Pulsa un puerto USB-C para cambiarlo entre USB 3 y solo USB 2. Conectado directamente a un puerto normal, el iPad "
+        "se reconecta cada pocos segundos; en un puerto solo USB 2 (o a través de un hub USB 2) se mantiene conectado.",
+    "USB 2 only": "Solo USB 2", "empty": "vacío",
+    "Install the port helper first:": "Instala antes el ayudante de puertos:",
+    "Could not change the port: {}": "No se pudo cambiar el puerto: {}",
+    "{} now runs at USB 2 only.": "{} funciona ahora solo a USB 2.", "{} is back to USB 3.": "{} vuelve a USB 3.",
+    "USB-C Left Back": "USB-C izquierdo trasero", "USB-C Left Front": "USB-C izquierdo delantero",
+    "USB-C Right": "USB-C derecho",
     "Wi-Fi only": "Solo Wi-Fi", "If the connection drops": "Si se corta la conexión",
     "Stop": "Detener", "Keep the screen and retry for {} s": "Mantener la pantalla y reintentar {} s",
     "USB": "USB", "Wi-Fi": "Wi-Fi", "not connected": "no conectado", "connected": "conectado",
     "not seen yet": "aún no detectado", "last seen at {}": "visto en {}",
-    "USB keeps dropping ({} times in the last 2 minutes): the cable or port is failing. Automatic will use Wi-Fi.":
-        "El USB se cae continuamente ({} veces en los últimos 2 minutos): falla el cable o el puerto. Automática usará Wi-Fi.",
+    "USB keeps dropping ({} times in the last 2 minutes): switch its port to USB 2 only below, or use a USB 2 hub.":
+        "El USB se cae continuamente ({} veces en los últimos 2 minutos): cambia su puerto a solo USB 2 abajo, o usa un hub USB 2.",
     "Quality": "Calidad", "Data saver (8 Mbit/s)": "Ahorro (8 Mbit/s)", "Balanced (18 Mbit/s)": "Equilibrada (18 Mbit/s)",
     "High (30 Mbit/s)": "Alta (30 Mbit/s)", "Custom": "Personalizada", "Bitrate (Mbit/s)": "Bitrate (Mbit/s)",
     "Encoded size": "Tamaño codificado", "Lower sizes use less CPU and bandwidth; the iPad scales it up.":
@@ -117,11 +135,12 @@ CONF = Path.home() / ".config/opendisplay-gui/settings.json"
 LOG = Path("/tmp/opendisplay-gui.log")
 
 DEFAULTS = {"virtual": True, "vres": "", "vscale": "", "fps": 60, "side": "right", "align": "bottom",
-            "reference": "", "transport": "auto", "reconnect": 30, "quality": "balanced", "bitrate": 18,
+            "reference": "", "transport": "auto", "switch_flaky": True, "reconnect": 30, "quality": "balanced", "bitrate": 18,
             "scale": 100, "encoder": "software", "preset": "ultrafast", "input": True, "args": "",
             "device": "", "devices": {}}
 
-TRANSPORTS = [("auto", "Automatic (USB, Wi-Fi if it drops)"), ("usb", "USB only"), ("wifi", "Wi-Fi only")]
+TRANSPORTS = [("auto", "Automatic: USB first, Wi-Fi if it drops"), ("auto_wifi", "Automatic: Wi-Fi first, USB if it drops"),
+              ("usb", "USB only"), ("wifi", "Wi-Fi only")]
 RECONNECTS = [0, 10, 30, 60, 120]
 RATES = [30, 60, 90, 120]
 VSCALES = ["", "1", "1.25", "1.5", "2", "2.5", "3"]
@@ -137,6 +156,14 @@ PRESETS = [("ultrafast", "ultrafast (lowest latency)"), ("superfast", "superfast
 # Shown when the iPad's own size is not known yet (it is learnt from the first connection).
 COMMON_SIZES = ["2732x2048", "2420x1668", "2388x1668", "2360x1640", "2048x1536", "1640x1180"]
 USB_FLAP_WINDOW = 120
+
+USB2_HELPER = Path("/usr/local/bin/opendisplay-usb2-only")
+USB2_RULES = Path("/etc/udev/rules.d/91-opendisplay-usb2-only.rules")
+USB2_INSTALL = Path(__file__).resolve().parent / "system/install-usb2-helper.sh"
+# Where the labelled USB-C connectors sit on the 14"/16" MacBook Pro (2021 and later), seen from above:
+# side, then 0 = back (hinge) … 1 = front. The other ports are drawn only for orientation.
+PORT_PLACES = {"USB-C Left Back": ("left", 0.38), "USB-C Left Front": ("left", 0.60), "USB-C Right": ("right", 0.50)}
+OTHER_PORTS = [("left", 0.16, "MagSafe"), ("left", 0.84, "Jack"), ("right", 0.22, "HDMI"), ("right", 0.78, "SD")]
 
 
 def load_conf():
@@ -224,6 +251,50 @@ def same_name(a, b):
     return bool(norm(a)) and norm(a) == norm(b)
 
 
+def usb_c_ports():
+    """[(label, controller)] of the USB-C connectors, from the device tree's Type-C graph (Apple Silicon): each
+    connector's port@0 endpoint points at the endpoint of its USB controller node usb@ADDR (ADDR.usb in sysfs)."""
+    soc = Path("/proc/device-tree/soc")
+    endpoints = {}
+    for ep in soc.glob("usb@*/ports/port@*/endpoint*"):
+        try:
+            endpoints[(ep / "phandle").read_bytes()] = next(part for part in ep.parts if part.startswith("usb@"))
+        except (OSError, StopIteration):
+            pass
+    ports = []
+    for conn in sorted(soc.glob("i2c@*/usb-pd@*/connector")):
+        try:
+            label = (conn / "label").read_bytes().strip(b"\0").decode()
+        except OSError:
+            continue  # MagSafe has no label and no USB
+        for remote in conn.glob("ports/port@0/endpoint*/remote-endpoint"):
+            node = endpoints.get(remote.read_bytes())
+            if node:
+                ports.append((label, node.split("@", 1)[1] + ".usb"))
+    return ports
+
+
+def port_devices(controller):
+    names = []
+    for dev in sorted(Path("/sys/bus/usb/devices").glob("[0-9]*-*")):
+        if ":" in dev.name:
+            continue
+        try:
+            if f"/{controller}/" in str(dev.resolve()):
+                names.append((dev / "product").read_text().strip())
+        except OSError:
+            pass
+    # The iPad first; a dock's Billboard device (alt-mode info only) says nothing useful.
+    return sorted((n for n in names if n != "Billboard"), key=lambda n: n != "iPad")
+
+
+def usb2_only_ports():
+    try:
+        return set(re.findall(r'DEVPATH=="\*/([0-9a-f]+\.usb)/\*"', USB2_RULES.read_text()))
+    except OSError:
+        return set()
+
+
 def cleanup_outputs():
     """A sender that was killed leaves its virtual screen and pinned monitor rules behind; undo both."""
     leftover = [m["name"] for m in hypr_monitors() if m["name"].startswith("OpenDisplay-")]
@@ -259,6 +330,7 @@ class App(tk.Tk):
         self.status, self.detail, self.via, self.sharing = tr("Not connected"), "", "", ""
         self.stopping = False
         self.combos = {}
+        self.ports, self.port_state = usb_c_ports(), None
 
         self.build()
         self.fill_devices()
@@ -419,12 +491,26 @@ class App(tk.Tk):
     def build_connection(self, t):
         self.section(t, "Connection")
         self.v_transport = self.radios(t, "transport", TRANSPORTS)
+        self.v_flaky = tk.BooleanVar(value=bool(self.conf["switch_flaky"]))
+        ttk.Checkbutton(t, text=tr("Switch to the other connection when one keeps dropping"), variable=self.v_flaky,
+                        command=lambda: self.set("switch_flaky", bool(self.v_flaky.get()))).pack(anchor="w", pady=(px(6), 0))
+        self.note(t, "On: after a drop it reconnects over the other connection first, and starts on Wi-Fi if USB has "
+                     "been flapping. Off: it always retries your first choice first.")
         self.section(t, "If the connection drops")
         self.combo(t, "reconnect", 36)
         self.section(t, "USB")
         self.usb_l = self.note(t)
         self.section(t, "Wi-Fi")
         self.wifi_l = self.note(t)
+        if self.ports:
+            self.section(t, "USB-C ports")
+            self.port_canvas = tk.Canvas(t, width=px(600), height=px(250), highlightthickness=0, borderwidth=0,
+                                         background=self.colors.get("background", "white"))
+            self.port_canvas.pack(anchor="w", pady=(px(2), px(4)))
+            self.note(t, "Click a USB-C port to switch it between USB 3 and USB 2 only. Plugged straight into a normal "
+                         "port, the iPad reconnects every few seconds; on a USB 2 only port (or through a USB 2 hub) "
+                         "it stays connected.")
+            self.port_msg = self.note(t, pady=(px(2), 0))
 
     def build_video(self, t):
         self.section(t, "Quality")
@@ -509,6 +595,7 @@ class App(tk.Tk):
         save_conf(self.conf)
         self.v_virtual.set(self.conf["virtual"])
         self.v_transport.set(self.conf["transport"])
+        self.v_flaky.set(self.conf["switch_flaky"])
         self.v_encoder.set(self.conf["encoder"])
         self.v_input.set(self.conf["input"])
         self.v_args.set("")
@@ -548,6 +635,7 @@ class App(tk.Tk):
         self.fill_devices()
 
     def on_usb(self, udids, names, now):
+        self.draw_ports()
         devices = self.conf["devices"]
         for udid in udids:
             dev = devices.setdefault(udid, {"udid": udid})
@@ -628,25 +716,98 @@ class App(tk.Tk):
             self.refresh_choices()
             self.show()
 
+    # ------------------------------------------------------------------ USB-C port map
+
+    def draw_ports(self, force=False):
+        if not self.ports:
+            return
+        usb2 = usb2_only_ports()
+        state = [(label, ctrl, ctrl in usb2, tuple(port_devices(ctrl))) for label, ctrl in self.ports]
+        if state == self.port_state and not force:
+            return
+        self.port_state = state
+        c, cv = self.colors, self.port_canvas
+        fg = c.get("foreground", "black")
+        muted = c.get("dark_foreground", "gray")
+        accent = c.get("accent", "blue")
+        body_fill = c.get("lighter_background", "#eee")
+        cv.delete("all")
+        w, h = int(cv.cget("width")), int(cv.cget("height"))
+        x0, x1, y0, y1 = w * 0.36, w * 0.64, px(22), h - px(22)
+        cv.create_text((x0 + x1) / 2, y0 - px(11), text=tr("Back (hinge)"), fill=muted, font=("", 9))
+        cv.create_text((x0 + x1) / 2, y1 + px(11), text=tr("Front"), fill=muted, font=("", 9))
+        cv.create_rectangle(x0, y0, x1, y1, fill=body_fill, outline=muted, width=2)
+        cv.create_rectangle(x0 + px(10), y0 + px(12), x1 - px(10), y0 + (y1 - y0) * 0.55, outline=muted, dash=(2, 3))
+        cv.create_rectangle((x0 + x1) / 2 - px(26), y0 + (y1 - y0) * 0.64, (x0 + x1) / 2 + px(26), y1 - px(10),
+                            outline=muted, dash=(2, 3))
+
+        def place(side, frac):
+            return (x0 if side == "left" else x1), y0 + (y1 - y0) * frac
+
+        for side, frac, name in OTHER_PORTS:
+            x, y = place(side, frac)
+            dx = -1 if side == "left" else 1
+            cv.create_rectangle(x, y - px(5), x + dx * px(8), y + px(5), fill=muted, outline="")
+            cv.create_text(x + dx * px(14), y, text=name, anchor="e" if dx < 0 else "w", fill=muted, font=("", 9))
+        for label, ctrl, only2, devices in state:
+            side, frac = PORT_PLACES.get(label, ("right", 0.95))
+            x, y = place(side, frac)
+            dx = -1 if side == "left" else 1
+            tag = f"port:{ctrl}"
+            cv.create_rectangle(x, y - px(9), x + dx * px(14), y + px(9), fill=accent if only2 else body_fill,
+                                outline=accent if only2 else fg, width=2, tags=(tag,))
+            mode = tr("USB 2 only") if only2 else "USB 3"
+            shown = ", ".join(devices[:3]) if devices else tr("empty")
+            cv.create_text(x + dx * px(22), y - px(8), text=f"{tr(label)}  ·  {mode}", anchor="e" if dx < 0 else "w",
+                           fill=accent if only2 else fg, font=("", 10, "bold"), tags=(tag,))
+            cv.create_text(x + dx * px(22), y + px(9), text=shown, anchor="e" if dx < 0 else "w",
+                           fill=accent if "iPad" in devices else muted, font=("", 9), tags=(tag,))
+            cv.tag_bind(tag, "<Button-1>", lambda _e, ctl=ctrl, lbl=label, on=not only2: self.toggle_usb2(ctl, lbl, on))
+            cv.tag_bind(tag, "<Enter>", lambda _e: cv.config(cursor="hand2"))
+            cv.tag_bind(tag, "<Leave>", lambda _e: cv.config(cursor=""))
+
+    def toggle_usb2(self, controller, label, on):
+        if not USB2_HELPER.exists():
+            self.port_msg.config(text=tr("Install the port helper first:") + f"  {USB2_INSTALL}")
+            return
+
+        def work():
+            r = run(["pkexec", str(USB2_HELPER), controller, "on" if on else "off"], 30)
+            ok = r is not None and r.returncode == 0
+            err = "" if ok else ((r.stderr or r.stdout).strip() if r else "pkexec failed")
+            self.events.put(("usb2", label, on, ok, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_usb2(self, label, on, ok, err):
+        if ok:
+            self.port_msg.config(text=(tr("{} now runs at USB 2 only.") if on else tr("{} is back to USB 3.")).format(tr(label)))
+        else:
+            self.port_msg.config(text=tr("Could not change the port: {}").format(err))
+        self.draw_ports(force=True)
+
     # ------------------------------------------------------------------ command
 
     def command(self, reference=None):
         c, dev = self.conf, self.device() or {}
         cmd = [str(CLI), "--mode", "extend" if c["virtual"] else "mirror", "--fps", str(c["fps"]),
                "--encoder", c["encoder"], "--preset", c["preset"]]
-        udid = dev.get("udid") if dev.get("udid") in self.usb_online else None
+        udid = dev.get("udid") if self.usb_present(dev.get("udid")) else None
         wifi = self.wifi_seen.get(c["device"]) or dev.get("wifi")
         host, _, port = (wifi or "").partition(":")
-        if udid and c["transport"] == "auto" and wifi and self.usb_unstable(udid):
-            udid = None  # a cable that keeps dropping would only flash before falling back
-        if c["transport"] == "wifi" or (c["transport"] == "auto" and not udid):
+        flaky_usb = c["switch_flaky"] and udid and len(self.usb_hist.get(udid, ())) >= 4
+        wifi_first = wifi and (c["transport"] == "auto_wifi" or (c["transport"] == "auto" and flaky_usb))
+        if c["transport"] == "wifi" or wifi_first or (c["transport"] in ("auto", "auto_wifi") and not udid):
             cmd += ["--transport", "wifi", "--host", host] + (["--port", port] if port else [])
+            if wifi_first and dev.get("udid"):
+                cmd += ["--fallback-udid", dev["udid"]]
         else:
             cmd += ["--transport", "usb"] + (["--udid", dev["udid"]] if dev.get("udid") else [])
-            if c["transport"] == "auto" and wifi:
+            if c["transport"] in ("auto", "auto_wifi") and wifi:
                 cmd += ["--fallback-host", wifi]
         if c["reconnect"]:
             cmd += ["--reconnect", str(c["reconnect"])]
+            if not c["switch_flaky"] and c["transport"] in ("auto", "auto_wifi"):
+                cmd.append("--prefer-primary")
         reference = reference if reference is not None else c["reference"]
         if reference:
             cmd += ["--reference-monitor", reference]
@@ -667,8 +828,10 @@ class App(tk.Tk):
             pass
         return cmd
 
-    def usb_unstable(self, udid):
-        return len(self.usb_hist.get(udid, ())) >= 4
+    def usb_present(self, udid):
+        """Plugged in now, or seen within the last two minutes: a link that drops comes back within seconds, and the
+        sender waits for it (its own retries cover the gap)."""
+        return bool(udid) and (udid in self.usb_online or bool(self.usb_hist.get(udid)))
 
     def copy_command(self):
         self.clipboard_clear()
@@ -718,8 +881,8 @@ class App(tk.Tk):
             state = tr("connected") if udid in self.usb_online else tr("not connected")
             text = f"{state}  ·  {udid}"
             if flaps >= 4:
-                text += "\n" + tr("USB keeps dropping ({} times in the last 2 minutes): the cable or port is failing. "
-                                  "Automatic will use Wi-Fi.").format(flaps)
+                text += "\n" + tr("USB keeps dropping ({} times in the last 2 minutes): switch its port to USB 2 only "
+                                  "below, or use a USB 2 hub.").format(flaps)
             self.usb_l.config(text=text, style=self.style("Error.TLabel" if flaps >= 4 else "Muted.TLabel"))
         else:
             self.usb_l.config(text=tr("not seen yet"), style=self.style("Muted.TLabel"))
@@ -744,7 +907,7 @@ class App(tk.Tk):
         if not dev:
             self.detail = tr("Select a device first.")
             return self.show()
-        usb_ok = dev.get("udid") in self.usb_online
+        usb_ok = self.usb_present(dev.get("udid"))
         wifi_ok = bool(self.wifi_seen.get(dev_id) or dev.get("wifi"))
         transport = self.conf["transport"]
         if not (usb_ok or wifi_ok) or (transport == "usb" and not usb_ok) or (transport == "wifi" and not wifi_ok):
@@ -853,6 +1016,8 @@ class App(tk.Tk):
                     self.on_wifi(event[1])
                 elif event[0] == "stopped":
                     self.finished(tr("Not connected"))
+                elif event[0] == "usb2":
+                    self.on_usb2(*event[1:])
         except queue.Empty:
             pass
         if self.proc is not None and not self.stopping:

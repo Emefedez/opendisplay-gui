@@ -1,0 +1,76 @@
+#!/usr/bin/python3 -I
+"""Per-port "USB 2 only" for Apple Silicon USB-C ports.
+
+An iPad plugged straight into a USB-C port of an Asahi Mac attempts USB 3, falls back, and detaches every few
+seconds; through a USB 2 hub it is stable. Disabling the SuperSpeed root-hub ports of that port's controller
+makes devices there connect at USB 2 directly. The controller is torn down and re-created on every unplug, so
+the setting is a udev rule that re-applies it to each new SuperSpeed root hub.
+
+  opendisplay-usb2-only --list                  controllers set to USB 2 only
+  opendisplay-usb2-only <ctrl> on|off           e.g. b02280000.usb on (writes the rule, applies now)
+  opendisplay-usb2-only --apply <usbN>          used by the udev rule
+"""
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+RULES = Path("/etc/udev/rules.d/91-opendisplay-usb2-only.rules")
+CONTROLLER = re.compile(r"^[0-9a-f]+\.usb$")
+SUPERSPEED = ("5000", "10000", "20000")
+
+
+def configured():
+    try:
+        return set(re.findall(r'DEVPATH=="\*/([0-9a-f]+\.usb)/\*"', RULES.read_text()))
+    except OSError:
+        return set()
+
+
+def set_ports(hub, disable):
+    n = hub.name[3:]
+    for _ in range(40):  # the hub driver creates the port nodes just after the root hub's add event
+        ports = list(hub.glob(f"{n}-0:1.0/usb{n}-port*"))
+        if ports:
+            break
+        time.sleep(0.05)
+    for port in ports:
+        (port / "disable").write_text("1" if disable else "0")
+
+
+def superspeed_hubs(ctrl):
+    for hub in Path("/sys/bus/usb/devices").glob("usb*"):
+        if f"/{ctrl}/" in str(hub.resolve()) and (hub / "speed").read_text().strip() in SUPERSPEED:
+            yield hub
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--list"]:
+        print(" ".join(sorted(configured())))
+    elif len(args) == 2 and args[0] == "--apply" and re.fullmatch(r"usb\d+", args[1]):
+        set_ports(Path("/sys/bus/usb/devices") / args[1], True)
+    elif len(args) == 2 and CONTROLLER.match(args[0]) and args[1] in ("on", "off"):
+        ctrl, on = args[0], args[1] == "on"
+        if not Path(f"/sys/bus/platform/devices/{ctrl}").exists():
+            sys.exit(f"unknown USB controller {ctrl}")
+        ctrls = configured() | {ctrl} if on else configured() - {ctrl}
+        if ctrls:
+            lines = ["# Managed by /usr/local/bin/opendisplay-usb2-only (OpenDisplay GUI, Connection tab).",
+                     "# USB-C ports listed here run at USB 2: their SuperSpeed root-hub ports are disabled."]
+            lines += [f'ACTION=="add", SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", KERNEL=="usb[0-9]*", '
+                      f'DEVPATH=="*/{c}/*", ATTR{{speed}}=="5000|10000|20000", '
+                      f'RUN+="/usr/local/bin/opendisplay-usb2-only --apply %k"' for c in sorted(ctrls)]
+            RULES.write_text("\n".join(lines) + "\n")
+        else:
+            RULES.unlink(missing_ok=True)
+        subprocess.run(["udevadm", "control", "--reload"], check=False)
+        for hub in superspeed_hubs(ctrl):
+            set_ports(hub, on)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
