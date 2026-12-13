@@ -1,0 +1,2184 @@
+diff --git i/Linux/gui/gui_controller.cpp w/Linux/gui/gui_controller.cpp
+index af9660a..3ea67b2 100644
+--- i/Linux/gui/gui_controller.cpp
++++ w/Linux/gui/gui_controller.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "session_worker.hpp"
+ 
++#include "opendisplay/discovery.hpp"
+ #include "opendisplay/log.hpp"
+ #include "opendisplay/types.hpp"
+ 
+@@ -9,13 +10,19 @@
+ #include <QApplication>
+ #include <QCoreApplication>
+ #include <QIcon>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
+ #include <QMenu>
++#include <QProcess>
+ #include <QMetaObject>
+ #include <QRegularExpression>
+ #include <QStyle>
+ #include <QSystemTrayIcon>
++#include <QThread>
+ #include <QTimer>
+ 
++#include <chrono>
+ #include <cmath>
+ #include <cstdint>
+ #include <stdexcept>
+@@ -100,9 +107,43 @@ od::Size pixelSize(const QString& value) {
+     return result;
+ }
+ 
++std::optional<od::AspectRatio> aspectRatio(const QString& value) {
++    const QString trimmed = value.trimmed().toLower();
++    if (trimmed.isEmpty() || trimmed == QStringLiteral("ipad")
++        || trimmed == QStringLiteral("native") || trimmed == QStringLiteral("auto")) {
++        return std::nullopt;
++    }
++    static const QRegularExpression rx(
++        QStringLiteral(R"(^(\d+(?:\.\d+)?)\s*[:/xX]\s*(\d+(?:\.\d+)?)$)"));
++    const auto match = rx.match(trimmed);
++    if (match.hasMatch()) {
++        const double w = match.captured(1).toDouble();
++        const double h = match.captured(2).toDouble();
++        if (w > 0.0 && h > 0.0) {
++            return od::AspectRatio{.width = w, .height = h};
++        }
++    }
++    bool ok = false;
++    const double val = trimmed.toDouble(&ok);
++    if (ok && val > 0.0) {
++        return od::AspectRatio{.width = val, .height = 1.0};
++    }
++    throw std::runtime_error("Aspect ratio must be like 16:9, 16:10, 4:3, 3:2, or 'ipad'.");
++}
++
+ od::Options optionsFrom(const QVariantMap& values) {
+     od::Options options;
+     options.transport = transport(text(values, "transport", "auto"));
++    if (const auto port = text(values, "port"); !port.isEmpty()) {
++        options.port = static_cast<std::uint16_t>(port.toUInt());
++    }
++    if (const auto preset = text(values, "preset"); !preset.isEmpty()) {
++        options.preset = preset.toStdString();
++    }
++    const double encodedScale = values.value(QStringLiteral("encodedScale"), 1.0).toDouble();
++    if (encodedScale > 0.0 && encodedScale <= 1.0) options.scale = encodedScale;
++    const int refresh = values.value(QStringLiteral("refreshRate"), 0).toInt();
++    if (refresh > 0) options.display.refreshRate = refresh;
+     options.mode = mode(text(values, "mode", "extend"));
+     options.encoder = encoder(text(values, "encoder", "auto"));
+     options.compositor = compositor(text(values, "compositor", "auto"));
+@@ -135,6 +176,10 @@ od::Options optionsFrom(const QVariantMap& values) {
+     if (!virtualResolution.isEmpty()) {
+         options.display.virtualResolution = pixelSize(virtualResolution);
+     }
++    const QString aspect = text(values, "aspectRatio");
++    if (!aspect.isEmpty()) {
++        options.display.aspectRatio = aspectRatio(aspect);
++    }
+     const QString displayScale = text(values, "displayScale");
+     if (!displayScale.isEmpty()) {
+         bool valid = false;
+@@ -147,6 +192,27 @@ od::Options optionsFrom(const QVariantMap& values) {
+     return options;
+ }
+ 
++QStringList hyprMonitorNames() {
++    QProcess process;
++    process.start(QStringLiteral("hyprctl"), {QStringLiteral("monitors"), QStringLiteral("-j")});
++    if (!process.waitForFinished(3000)) return {};
++    QStringList names;
++    for (const auto& item : QJsonDocument::fromJson(process.readAllStandardOutput()).array()) {
++        names << item.toObject().value(QStringLiteral("name")).toString();
++    }
++    return names;
++}
++
++/// The sender leaves its virtual monitor behind when it is killed; clear any stale ones.
++void removeStaleVirtualMonitors() {
++    for (const auto& name : hyprMonitorNames()) {
++        if (name.startsWith(QStringLiteral("OpenDisplay-"))) {
++            QProcess::execute(QStringLiteral("hyprctl"),
++                              {QStringLiteral("output"), QStringLiteral("remove"), name});
++        }
++    }
++}
++
+ }  // namespace
+ 
+ GuiController::GuiController(QObject* parent)
+@@ -159,6 +225,9 @@ GuiController::GuiController(QObject* parent)
+             this, &GuiController::applyWorkerState);
+     workerThread_.start();
+     createTray();
++    removeStaleVirtualMonitors();
++    refreshMonitors();
++    rescan();
+ }
+ 
+ GuiController::~GuiController() {
+@@ -183,6 +252,7 @@ void GuiController::connectDevice(const QVariantMap& values) {
+         auto options = optionsFrom(values);
+         od::verboseLogging = options.verbose;
+         pendingSettings_ = values;
++        removeStaleVirtualMonitors();
+         status_ = QStringLiteral("Connecting");
+         detail_ = QStringLiteral("Preparing the connection…");
+         busy_ = true;
+@@ -220,6 +290,56 @@ void GuiController::disconnectDevice() {
+     QMetaObject::invokeMethod(worker_, &SessionWorker::stop, Qt::QueuedConnection);
+ }
+ 
++void GuiController::rescan() {
++    if (scanning_) return;
++    scanning_ = true;
++    emit devicesChanged();
++    auto* thread = QThread::create([this] {
++        QVariantList found;
++        auto add = [&found](const od::Endpoint& endpoint) {
++            const bool usb = endpoint.kind == od::TransportKind::Usb;
++            QVariantMap device{
++                {QStringLiteral("kind"), usb ? QStringLiteral("usb") : QStringLiteral("wifi")},
++                {QStringLiteral("name"), QString::fromStdString(endpoint.name.empty()
++                     ? (usb ? std::string("iPhone / iPad") : endpoint.host) : endpoint.name)},
++                {QStringLiteral("host"), QString::fromStdString(endpoint.host)},
++                {QStringLiteral("port"), endpoint.port},
++                {QStringLiteral("udid"), QString::fromStdString(endpoint.udid)},
++            };
++            found << device;
++        };
++        try {
++            for (const auto& endpoint : od::discoverUsb()) add(endpoint);
++            for (const auto& endpoint : od::discoverWifi(std::chrono::milliseconds(1500))) add(endpoint);
++        } catch (const std::exception&) {
++        }
++        QMetaObject::invokeMethod(this, [this, found] {
++            devices_ = found;
++            scanning_ = false;
++            emit devicesChanged();
++        }, Qt::QueuedConnection);
++    });
++    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
++    thread->start();
++}
++
++void GuiController::refreshMonitors() {
++    QStringList names;
++    for (const auto& name : hyprMonitorNames()) {
++        if (!name.startsWith(QStringLiteral("OpenDisplay-"))) names << name;
++    }
++    if (names != monitors_) {
++        monitors_ = names;
++        emit monitorsChanged();
++    }
++}
++
++void GuiController::appendLog(const QString& text) {
++    log_ += text;
++    if (log_.size() > 60000) log_.remove(0, log_.size() - 40000);
++    emit logChanged();
++}
++
+ void GuiController::quit() {
+     if (quitting_) return;
+     quitting_ = true;
+@@ -246,6 +366,10 @@ void GuiController::applyWorkerState(const QString& status, const QString& detai
+     tray_->setToolTip(connected_ ? QStringLiteral("OpenDisplay — Connected")
+                                  : QStringLiteral("OpenDisplay — %1").arg(status_));
+     emit stateChanged();
++    if (!busy_ && !connected_) {
++        removeStaleVirtualMonitors();
++        refreshMonitors();
++    }
+ 
+     if (trayAvailable_ && connected_ && !wasConnected) {
+         tray_->showMessage(QStringLiteral("OpenDisplay"), detail_,
+@@ -281,8 +405,11 @@ void GuiController::createTray() {
+     connect(quitAction, &QAction::triggered, this, &GuiController::quit);
+     connect(tray_, &QSystemTrayIcon::activated, this,
+             [this](const QSystemTrayIcon::ActivationReason reason) {
+-                if (reason == QSystemTrayIcon::Trigger
+-                    || reason == QSystemTrayIcon::DoubleClick) {
++                if (reason == QSystemTrayIcon::Trigger) {
++                    if (trayMenu_) {
++                        trayMenu_->popup(QCursor::pos());
++                    }
++                } else if (reason == QSystemTrayIcon::DoubleClick) {
+                     emit showWindowRequested();
+                 }
+             });
+diff --git i/Linux/gui/gui_controller.hpp w/Linux/gui/gui_controller.hpp
+index b8ccf23..8a7ebc9 100644
+--- i/Linux/gui/gui_controller.hpp
++++ w/Linux/gui/gui_controller.hpp
+@@ -3,6 +3,8 @@
+ #include <QObject>
+ #include <QSettings>
+ #include <QThread>
++#include <QStringList>
++#include <QVariantList>
+ #include <QVariantMap>
+ 
+ class QAction;
+@@ -23,6 +25,10 @@ class GuiController final : public QObject {
+     Q_PROPERTY(bool trayAvailable READ trayAvailable NOTIFY trayAvailableChanged)
+     Q_PROPERTY(bool quitting READ quitting NOTIFY quittingChanged)
+     Q_PROPERTY(QVariantMap savedSettings READ savedSettings CONSTANT)
++    Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
++    Q_PROPERTY(bool scanning READ scanning NOTIFY devicesChanged)
++    Q_PROPERTY(QStringList monitors READ monitors NOTIFY monitorsChanged)
++    Q_PROPERTY(QString log READ log NOTIFY logChanged)
+ 
+ public:
+     explicit GuiController(QObject* parent = nullptr);
+@@ -35,17 +41,27 @@ public:
+     [[nodiscard]] bool trayAvailable() const { return trayAvailable_; }
+     [[nodiscard]] bool quitting() const { return quitting_; }
+     [[nodiscard]] QVariantMap savedSettings() const;
++    [[nodiscard]] QVariantList devices() const { return devices_; }
++    [[nodiscard]] bool scanning() const { return scanning_; }
++    [[nodiscard]] QStringList monitors() const { return monitors_; }
++    [[nodiscard]] QString log() const { return log_; }
+ 
+     Q_INVOKABLE void connectDevice(const QVariantMap& values);
+     Q_INVOKABLE void connectLast();
+     Q_INVOKABLE void disconnectDevice();
+     Q_INVOKABLE void quit();
++    Q_INVOKABLE void rescan();
++    Q_INVOKABLE void refreshMonitors();
++    Q_INVOKABLE void appendLog(const QString& text);
+ 
+ signals:
+     void stateChanged();
+     void trayAvailableChanged();
+     void quittingChanged();
+     void showWindowRequested();
++    void devicesChanged();
++    void monitorsChanged();
++    void logChanged();
+ 
+ private slots:
+     void applyWorkerState(const QString& status, const QString& detail,
+@@ -56,6 +72,10 @@ private:
+     void createTray();
+     void setLocalError(const QString& message);
+ 
++    QVariantList devices_;
++    QStringList monitors_;
++    QString log_;
++    bool scanning_ = false;
+     QSettings settings_;
+     QVariantMap pendingSettings_;
+     QThread workerThread_;
+diff --git i/Linux/gui/gui_main.cpp w/Linux/gui/gui_main.cpp
+index fbae46c..f1b8e49 100644
+--- i/Linux/gui/gui_main.cpp
++++ w/Linux/gui/gui_main.cpp
+@@ -5,8 +5,11 @@
+ #include <QIcon>
+ #include <QQmlApplicationEngine>
+ #include <QStyle>
++#include <QSocketNotifier>
+ #include <QVariant>
+ 
++#include <unistd.h>
++
+ int main(int argc, char* argv[]) {
+     QApplication application(argc, argv);
+     QCoreApplication::setApplicationName(QStringLiteral("OpenDisplay"));
+@@ -21,6 +24,20 @@ int main(int argc, char* argv[]) {
+     QApplication::setWindowIcon(applicationIcon);
+ 
+     od::gui::GuiController controller;
++    // Mirror the sender's log (written to stderr) into the GUI's log panel, keeping the terminal copy.
++    int logPipe[2]{};
++    const int terminalStderr = ::dup(STDERR_FILENO);
++    if (::pipe(logPipe) == 0) {
++        ::dup2(logPipe[1], STDERR_FILENO);
++        auto* notifier = new QSocketNotifier(logPipe[0], QSocketNotifier::Read, &application);
++        QObject::connect(notifier, &QSocketNotifier::activated, [&controller, logPipe, terminalStderr] {
++            char buffer[4096];
++            const auto count = ::read(logPipe[0], buffer, sizeof buffer);
++            if (count <= 0) return;
++            if (terminalStderr >= 0) { [[maybe_unused]] auto ignored = ::write(terminalStderr, buffer, static_cast<size_t>(count)); }
++            controller.appendLog(QString::fromUtf8(buffer, static_cast<qsizetype>(count)));
++        });
++    }
+     QQmlApplicationEngine engine;
+     engine.setInitialProperties({
+         {QStringLiteral("controller"), QVariant::fromValue(&controller)},
+diff --git i/Linux/gui/qml/Main.qml w/Linux/gui/qml/Main.qml
+index 2f14ba0..db86e96 100644
+--- i/Linux/gui/qml/Main.qml
++++ w/Linux/gui/qml/Main.qml
+@@ -3,50 +3,126 @@ import QtQuick.Controls as Controls
+ import QtQuick.Layouts
+ import org.kde.kirigami as Kirigami
+ 
++// Layout follows the QEMU VM Manager / Render Mode tools: device sidebar on the left, one scrolling
++// settings page on the right, a wrapping toolbar and a status line.
+ Kirigami.ApplicationWindow {
+     id: root
+ 
+     required property var controller
+ 
+-    width: 560
+-    height: 720
+-    minimumWidth: 460
+-    minimumHeight: 560
++    width: 960
++    height: 680
++    minimumWidth: 720
++    minimumHeight: 500
+     visible: true
+     title: qsTr("OpenDisplay")
+ 
++    // ---- settings state -------------------------------------------------------------------
++
++    property string mode: "mirror"
++    property string monitor: ""
++    property string extendTo: "right"
++    property string alignTo: "bottom"
++    property string quality: "balanced"
++    property int fps: 60
++    property int refresh: 0          // 0 = follow the frame rate
++    property real encodedScale: 1.0
++    property bool forwardInput: true
++    property bool verbose: false
++    property int deviceIndex: -1
++
++    readonly property var qualities: ({
++        "fast":     { "preset": "ultrafast", "mbps": 18 },
++        "balanced": { "preset": "veryfast",  "mbps": 30 },
++        "sharp":    { "preset": "faster",    "mbps": 45 }
++    })
++
++    readonly property var device: deviceIndex >= 0 && deviceIndex < controller.devices.length
++                                  ? controller.devices[deviceIndex] : null
++
+     function saved(name, fallback) {
+         const value = root.controller.savedSettings[name]
+         return value === undefined || value === null ? fallback : value
+     }
+ 
+-    function selectSaved(combo, name, fallback) {
+-        const index = combo.indexOfValue(saved(name, fallback))
+-        combo.currentIndex = index >= 0 ? index : 0
++    function loadSaved() {
++        mode = saved("mode", "mirror")
++        monitor = saved("referenceMonitor", "")
++        extendTo = saved("extendTo", "right")
++        alignTo = saved("alignTo", "bottom")
++        quality = saved("quality", "balanced")
++        fps = saved("fps", 60)
++        refresh = saved("refreshRate", 0)
++        encodedScale = saved("encodedScale", 1.0)
++        forwardInput = saved("input", true)
++        verbose = saved("verbose", false)
++        aspectRatioBox.currentIndex = Math.max(0, aspectRatioBox.model.indexOf(saved("aspectRatio", "iPad")))
++        resolutionBox.editText = saved("virtualResolution", "")
++        scaleField.text = saved("displayScale", "")
++        bitrateSpin.value = saved("bitrateMbps", qualities[quality].mbps)
++    }
++
++    function pickDevice() {
++        const list = controller.devices
++        if (list.length === 0) { deviceIndex = -1; return }
++        const last = saved("deviceKey", "")
++        for (let i = 0; i < list.length; ++i) {
++            if (list[i].kind + ":" + (list[i].udid || list[i].host) === last) { deviceIndex = i; return }
++        }
++        for (let i = 0; i < list.length; ++i) {
++            if (list[i].kind === "usb") { deviceIndex = i; return }
++        }
++        deviceIndex = 0
+     }
+ 
+     function connectionSettings() {
++        const q = qualities[quality]
++        const d = device
+         return {
+-            "transport": transportBox.currentValue,
+-            "mode": modeBox.currentValue,
+-            "encoder": encoderBox.currentValue,
++            "transport": d ? d.kind : "auto",
++            "host": d && d.kind === "wifi" ? d.host : "",
++            "port": d && d.kind === "wifi" ? String(d.port) : "",
++            "udid": d && d.kind === "usb" ? d.udid : "",
++            "deviceKey": d ? d.kind + ":" + (d.udid || d.host) : "",
++            "mode": mode,
++            "encoder": "software",
+             "compositor": compositorBox.currentValue,
+-            "host": hostField.text,
+-            "udid": udidField.text,
+-            "referenceMonitor": referenceField.text,
+-            "extendTo": extendBox.currentValue,
+-            "alignTo": alignBox.currentValue,
++            "referenceMonitor": monitor,
++            "extendTo": extendTo,
++            "alignTo": alignTo,
+             "referenceSizeMm": referenceSizeField.text,
+             "receiverSizeMm": receiverSizeField.text,
+-            "virtualResolution": resolutionField.text,
+-            "displayScale": scaleField.text,
+-            "fps": fpsSpin.value,
++            "aspectRatio": mode === "extend" ? aspectRatioBox.currentText : "iPad",
++            "virtualResolution": mode === "extend" ? resolutionBox.editText : "",
++            "displayScale": mode === "extend" ? scaleField.text : "",
++            "refreshRate": mode === "extend" ? refresh : 0,
++            "quality": quality,
++            "preset": q.preset,
++            "fps": fps,
++            "encodedScale": encodedScale,
+             "bitrateMbps": bitrateSpin.value,
+-            "input": inputCheck.checked,
+-            "verbose": verboseCheck.checked
++            "input": forwardInput,
++            "verbose": verbose
+         }
+     }
+ 
++    function resetSettings() {
++        mode = "mirror"; extendTo = "right"; alignTo = "bottom"; quality = "balanced"
++        fps = 60; refresh = 0; encodedScale = 1.0; forwardInput = true; verbose = false
++        aspectRatioBox.currentIndex = 0
++        resolutionBox.editText = ""; scaleField.text = ""
++        referenceSizeField.text = ""; receiverSizeField.text = ""
++        bitrateSpin.value = qualities[quality].mbps
++    }
++
++    Component.onCompleted: { loadSaved(); pickDevice() }
++
++    Connections {
++        target: root.controller
++        function onDevicesChanged() { if (!root.controller.scanning) root.pickDevice() }
++        function onShowWindowRequested() { root.show(); root.raise(); root.requestActivate() }
++    }
++
+     onClosing: close => {
+         if (root.controller.trayAvailable && !root.controller.quitting) {
+             close.accepted = false
+@@ -56,286 +132,416 @@ Kirigami.ApplicationWindow {
+         }
+     }
+ 
+-    Connections {
+-        target: root.controller
++    // ---- reusable pieces ------------------------------------------------------------------
+ 
+-        function onShowWindowRequested() {
+-            root.show()
+-            root.raise()
+-            root.requestActivate()
++    component SectionLabel: Kirigami.Heading {
++        level: 4
++        Layout.topMargin: Kirigami.Units.largeSpacing
++        font.weight: Font.DemiBold
++    }
++
++    component Hint: Controls.Label {
++        Layout.fillWidth: true
++        wrapMode: Text.Wrap
++        color: Kirigami.Theme.disabledTextColor
++        font.pointSize: Kirigami.Theme.smallFont.pointSize
++    }
++
++    // Segmented single-choice row.
++    component Choice: Flow {
++        id: choice
++        property var options: []
++        property var current
++        signal picked(var value)
++        spacing: Kirigami.Units.smallSpacing
++        Repeater {
++            model: choice.options
++            Controls.Button {
++                required property var modelData
++                text: modelData.text
++                checkable: true
++                checked: choice.current === modelData.value
++                highlighted: checked
++                onClicked: choice.picked(modelData.value)
++            }
+         }
+     }
+ 
+-    pageStack.initialPage: Kirigami.ScrollablePage {
+-        id: page
+-        title: qsTr("OpenDisplay")
++    // ---- window body ----------------------------------------------------------------------
+ 
+-        ColumnLayout {
+-            width: page.availableWidth
+-            spacing: Kirigami.Units.largeSpacing
++    globalDrawer: null
++    pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.None
++    pageStack.initialPage: Kirigami.Page {
++        padding: 0
+ 
+-            RowLayout {
+-                Layout.fillWidth: true
+-                spacing: Kirigami.Units.largeSpacing
++        RowLayout {
++            anchors.fill: parent
++            spacing: 0
+ 
+-                Kirigami.Icon {
+-                    source: root.controller.connected ? "video-display" : "video-display-symbolic"
+-                    implicitWidth: Kirigami.Units.iconSizes.huge
+-                    implicitHeight: implicitWidth
+-                }
++            // Sidebar: devices
++            Rectangle {
++                Layout.fillHeight: true
++                Layout.preferredWidth: Kirigami.Units.gridUnit * 15
++                color: Kirigami.Theme.alternateBackgroundColor
+ 
+                 ColumnLayout {
+-                    Layout.fillWidth: true
+-                    spacing: 0
++                    anchors.fill: parent
++                    anchors.margins: Kirigami.Units.largeSpacing
++                    spacing: Kirigami.Units.smallSpacing
+ 
+-                    Kirigami.Heading {
+-                        text: root.controller.status
+-                        level: 2
++                    RowLayout {
++                        Layout.fillWidth: true
++                        Kirigami.Heading {
++                            Layout.fillWidth: true
++                            level: 3
++                            text: qsTr("Devices")
++                        }
++                        Controls.BusyIndicator {
++                            running: root.controller.scanning
++                            visible: running
++                            implicitWidth: Kirigami.Units.iconSizes.smallMedium
++                            implicitHeight: implicitWidth
++                        }
++                    }
++
++                    ListView {
++                        id: deviceList
++                        Layout.fillWidth: true
++                        Layout.fillHeight: true
++                        clip: true
++                        model: root.controller.devices
++                        currentIndex: root.deviceIndex
++                        spacing: 2
++                        delegate: Controls.ItemDelegate {
++                            required property var modelData
++                            required property int index
++                            width: ListView.view.width
++                            highlighted: index === root.deviceIndex
++                            enabled: !root.controller.connected && !root.controller.busy
++                            onClicked: root.deviceIndex = index
++                            contentItem: RowLayout {
++                                Kirigami.Icon {
++                                    source: modelData.kind === "usb" ? "drive-removable-media-usb"
++                                                                      : "network-wireless"
++                                    implicitWidth: Kirigami.Units.iconSizes.smallMedium
++                                    implicitHeight: implicitWidth
++                                }
++                                ColumnLayout {
++                                    spacing: 0
++                                    Controls.Label {
++                                        Layout.fillWidth: true
++                                        text: modelData.name
++                                        elide: Text.ElideRight
++                                    }
++                                    Controls.Label {
++                                        Layout.fillWidth: true
++                                        text: modelData.kind === "usb" ? qsTr("USB")
++                                                                       : qsTr("Wi-Fi") + " · " + modelData.host
++                                        elide: Text.ElideRight
++                                        color: Kirigami.Theme.disabledTextColor
++                                        font.pointSize: Kirigami.Theme.smallFont.pointSize
++                                    }
++                                }
++                            }
++                        }
++
++                        Kirigami.PlaceholderMessage {
++                            anchors.centerIn: parent
++                            width: parent.width - Kirigami.Units.gridUnit * 2
++                            visible: deviceList.count === 0 && !root.controller.scanning
++                            text: qsTr("No devices found")
++                            explanation: qsTr("Open OpenDisplay on the iPad (and plug it in for USB), then rescan.")
++                        }
++                    }
++
++                    Controls.Button {
++                        Layout.fillWidth: true
++                        text: qsTr("Rescan")
++                        icon.name: "view-refresh"
++                        enabled: !root.controller.scanning
++                        onClicked: root.controller.rescan()
++                    }
++                }
++            }
++
++            Kirigami.Separator { Layout.fillHeight: true }
++
++            // Main area
++            ColumnLayout {
++                Layout.fillWidth: true
++                Layout.fillHeight: true
++                Layout.margins: Kirigami.Units.largeSpacing
++                spacing: Kirigami.Units.smallSpacing
++
++                RowLayout {
++                    Layout.fillWidth: true
++                    ColumnLayout {
++                        Layout.fillWidth: true
++                        spacing: 0
++                        Kirigami.Heading {
++                            level: 2
++                            text: root.device ? root.device.name : qsTr("OpenDisplay")
++                        }
++                        Controls.Label {
++                            text: root.device
++                                  ? (root.device.kind === "usb" ? qsTr("USB") : qsTr("Wi-Fi") + " · " + root.device.host)
++                                  : qsTr("No device selected")
++                            color: Kirigami.Theme.disabledTextColor
++                        }
+                     }
+                     Controls.Label {
+-                        Layout.fillWidth: true
+-                        text: root.controller.detail
+-                        color: Kirigami.Theme.disabledTextColor
+-                        wrapMode: Text.Wrap
++                        text: (root.controller.connected ? "● " : "○ ") + root.controller.status
++                        color: root.controller.connected ? Kirigami.Theme.positiveTextColor
++                                                          : Kirigami.Theme.disabledTextColor
++                        font.weight: Font.DemiBold
++                    }
++                    Controls.BusyIndicator {
++                        running: root.controller.busy
++                        visible: running
++                        implicitWidth: Kirigami.Units.iconSizes.medium
++                        implicitHeight: implicitWidth
+                     }
+                 }
+ 
+-                Controls.BusyIndicator {
+-                    running: root.controller.busy
+-                    visible: running
+-                }
+-            }
+-
+-            Kirigami.InlineMessage {
+-                Layout.fillWidth: true
+-                visible: !root.controller.trayAvailable
+-                type: Kirigami.MessageType.Information
+-                text: qsTr("No StatusNotifier tray host was detected. OpenDisplay will remain a normal window and closing it will quit. Plasma's tray and StatusNotifier-compatible bars such as Waybar support background mode.")
+-            }
+-
+-            Kirigami.InlineMessage {
+-                Layout.fillWidth: true
+-                visible: root.controller.status === "Connection failed"
+-                         || root.controller.status === "Invalid settings"
+-                type: Kirigami.MessageType.Error
+-                text: root.controller.detail
+-            }
+-
+-            Kirigami.FormLayout {
+-                Layout.fillWidth: true
+-
+-                Controls.ComboBox {
+-                    id: transportBox
+-                    Kirigami.FormData.label: qsTr("Connection:")
+-                    textRole: "text"
+-                    valueRole: "value"
+-                    model: [
+-                        { "text": qsTr("Automatic"), "value": "auto" },
+-                        { "text": qsTr("Wi-Fi"), "value": "wifi" },
+-                        { "text": qsTr("USB"), "value": "usb" }
+-                    ]
+-                    Component.onCompleted: root.selectSaved(this, "transport", "auto")
+-                }
+-
+-                Controls.TextField {
+-                    id: hostField
+-                    Kirigami.FormData.label: qsTr("Wi-Fi address:")
+-                    placeholderText: qsTr("Automatic discovery")
+-                    text: root.saved("host", "")
+-                    enabled: !root.controller.busy && transportBox.currentValue !== "usb"
+-                }
+-
+-                Controls.TextField {
+-                    id: udidField
+-                    Kirigami.FormData.label: qsTr("USB device UDID:")
+-                    placeholderText: qsTr("First connected device")
+-                    text: root.saved("udid", "")
+-                    enabled: !root.controller.busy && transportBox.currentValue !== "wifi"
+-                }
+-
+-                Controls.ComboBox {
+-                    id: modeBox
+-                    Kirigami.FormData.label: qsTr("Display mode:")
+-                    textRole: "text"
+-                    valueRole: "value"
+-                    model: [
+-                        { "text": qsTr("Extend"), "value": "extend" },
+-                        { "text": qsTr("Mirror"), "value": "mirror" }
+-                    ]
+-                    Component.onCompleted: root.selectSaved(this, "mode", "extend")
+-                }
+-
+-                Controls.ComboBox {
+-                    id: encoderBox
+-                    Kirigami.FormData.label: qsTr("Encoder:")
+-                    textRole: "text"
+-                    valueRole: "value"
+-                    model: [
+-                        { "text": qsTr("Automatic"), "value": "auto" },
+-                        { "text": qsTr("VA-API"), "value": "vaapi" },
+-                        { "text": qsTr("NVENC"), "value": "nvenc" },
+-                        { "text": qsTr("Software"), "value": "software" }
+-                    ]
+-                    Component.onCompleted: root.selectSaved(this, "encoder", "auto")
+-                }
+-            }
+-
+-            Kirigami.Separator { Layout.fillWidth: true }
+-
+-            Kirigami.Heading {
+-                text: qsTr("Monitor layout")
+-                level: 3
+-            }
+-
+-            Kirigami.FormLayout {
+-                Layout.fillWidth: true
+-                enabled: modeBox.currentValue === "extend" && !root.controller.busy
+-
+-                Controls.ComboBox {
+-                    id: compositorBox
+-                    Kirigami.FormData.label: qsTr("Compositor:")
+-                    textRole: "text"
+-                    valueRole: "value"
+-                    model: [
+-                        { "text": qsTr("Automatic"), "value": "auto" },
+-                        { "text": qsTr("KDE Plasma"), "value": "kde" },
+-                        { "text": qsTr("Hyprland"), "value": "hyprland" }
+-                    ]
+-                    Component.onCompleted: root.selectSaved(this, "compositor", "auto")
+-                }
+-
+-                Controls.TextField {
+-                    id: referenceField
+-                    Kirigami.FormData.label: qsTr("Reference monitor:")
+-                    placeholderText: qsTr("Automatic when only one is active")
+-                    text: root.saved("referenceMonitor", "")
+-                }
+-
+-                Controls.ComboBox {
+-                    id: extendBox
+-                    Kirigami.FormData.label: qsTr("Extend to:")
+-                    textRole: "text"
+-                    valueRole: "value"
+-                    model: [
+-                        { "text": qsTr("Left"), "value": "left" },
+-                        { "text": qsTr("Right"), "value": "right" },
+-                        { "text": qsTr("Top"), "value": "top" },
+-                        { "text": qsTr("Bottom"), "value": "bottom" }
+-                    ]
+-                    Component.onCompleted: root.selectSaved(this, "extendTo", "right")
+-                    onCurrentValueChanged: {
+-                        const savedAlignment = root.saved("alignTo", "bottom")
+-                        const index = alignBox.indexOfValue(savedAlignment)
+-                        alignBox.currentIndex = index >= 0 ? index : 1
++                Flow {
++                    Layout.fillWidth: true
++                    spacing: Kirigami.Units.smallSpacing
++                    Controls.Button {
++                        text: qsTr("Connect")
++                        icon.name: "media-playback-start"
++                        highlighted: true
++                        enabled: !root.controller.connected && !root.controller.busy && root.device !== null
++                        onClicked: root.controller.connectDevice(root.connectionSettings())
++                    }
++                    Controls.Button {
++                        text: qsTr("Disconnect")
++                        icon.name: "media-playback-stop"
++                        enabled: root.controller.connected || root.controller.busy
++                        onClicked: root.controller.disconnectDevice()
++                    }
++                    Controls.Button {
++                        text: qsTr("Reset")
++                        icon.name: "edit-undo"
++                        enabled: !root.controller.connected && !root.controller.busy
++                        onClicked: root.resetSettings()
++                    }
++                    Controls.Button {
++                        text: qsTr("Log")
++                        icon.name: "utilities-terminal"
++                        onClicked: logSheet.open()
+                     }
+                 }
+ 
+-                Controls.ComboBox {
+-                    id: alignBox
+-                    Kirigami.FormData.label: qsTr("Align to:")
+-                    textRole: "text"
+-                    valueRole: "value"
+-                    model: extendBox.currentValue === "left" || extendBox.currentValue === "right"
+-                           ? [
+-                               { "text": qsTr("Top"), "value": "top" },
+-                               { "text": qsTr("Bottom"), "value": "bottom" },
+-                               { "text": qsTr("Center"), "value": "center" }
+-                             ]
+-                           : [
+-                               { "text": qsTr("Left"), "value": "left" },
+-                               { "text": qsTr("Right"), "value": "right" },
+-                               { "text": qsTr("Center"), "value": "center" }
+-                             ]
++                Kirigami.InlineMessage {
++                    Layout.fillWidth: true
++                    visible: root.controller.status === "Connection failed"
++                             || root.controller.status === "Invalid settings"
++                    type: Kirigami.MessageType.Error
++                    text: root.controller.detail
+                 }
+ 
+-                Controls.TextField {
+-                    id: referenceSizeField
+-                    Kirigami.FormData.label: qsTr("Reference size (mm):")
+-                    placeholderText: qsTr("e.g. 366.2x228.9")
+-                    text: root.saved("referenceSizeMm", "")
+-                    inputMethodHints: Qt.ImhFormattedNumbersOnly
+-                }
+-
+-                Controls.TextField {
+-                    id: receiverSizeField
+-                    Kirigami.FormData.label: qsTr("Receiver size (mm):")
+-                    placeholderText: qsTr("e.g. 232.8x160.5")
+-                    text: root.saved("receiverSizeMm", "")
+-                    inputMethodHints: Qt.ImhFormattedNumbersOnly
+-                }
+-
+-                Controls.TextField {
+-                    id: resolutionField
+-                    Kirigami.FormData.label: qsTr("Virtual resolution:")
+-                    placeholderText: qsTr("Automatic, or WIDTHxHEIGHT")
+-                    text: root.saved("virtualResolution", "")
+-                    inputMethodHints: Qt.ImhFormattedNumbersOnly
+-                }
+-
+-                Controls.TextField {
+-                    id: scaleField
+-                    Kirigami.FormData.label: qsTr("Display scale:")
+-                    placeholderText: qsTr("Automatic")
+-                    text: root.saved("displayScale", "")
+-                    inputMethodHints: Qt.ImhFormattedNumbersOnly
+-                }
+-            }
+-
+-            Kirigami.Separator { Layout.fillWidth: true }
+-
+-            Kirigami.FormLayout {
+-                Layout.fillWidth: true
+-
+-                Controls.SpinBox {
+-                    id: fpsSpin
+-                    Kirigami.FormData.label: qsTr("Frame rate:")
+-                    from: 1
+-                    to: 240
+-                    value: root.saved("fps", 60)
+-                }
+-
+-                Controls.SpinBox {
+-                    id: bitrateSpin
+-                    Kirigami.FormData.label: qsTr("Bitrate (Mbps):")
+-                    from: 1
+-                    to: 200
+-                    value: root.saved("bitrateMbps", 18)
+-                }
+-
+-                Controls.CheckBox {
+-                    id: inputCheck
+-                    Kirigami.FormData.label: qsTr("Input:")
+-                    text: qsTr("Forward touch and scrolling")
+-                    checked: root.saved("input", true)
+-                }
+-
+-                Controls.CheckBox {
+-                    id: verboseCheck
+-                    Kirigami.FormData.label: qsTr("Diagnostics:")
+-                    text: qsTr("Write verbose logs to the terminal")
+-                    checked: root.saved("verbose", false)
+-                }
+-            }
+-
+-            RowLayout {
+-                Layout.fillWidth: true
+-                Layout.topMargin: Kirigami.Units.largeSpacing
+-
+-                Item { Layout.fillWidth: true }
+-
+-                Controls.Button {
+-                    text: qsTr("Disconnect")
+-                    enabled: root.controller.connected || root.controller.busy
+-                    onClicked: root.controller.disconnectDevice()
+-                }
+-
+-                Controls.Button {
+-                    text: qsTr("Connect")
+-                    icon.name: "network-connect"
+-                    highlighted: true
++                Controls.ScrollView {
++                    id: scroller
++                    Layout.fillWidth: true
++                    Layout.fillHeight: true
++                    contentWidth: availableWidth
+                     enabled: !root.controller.connected && !root.controller.busy
+-                    onClicked: root.controller.connectDevice(root.connectionSettings())
++
++                    ColumnLayout {
++                        width: scroller.availableWidth
++                        spacing: Kirigami.Units.smallSpacing
++
++                        SectionLabel { text: qsTr("Mode") }
++                        Choice {
++                            current: root.mode
++                            options: [{ "text": qsTr("Mirror"), "value": "mirror" },
++                                      { "text": qsTr("Extend (new virtual monitor)"), "value": "extend" }]
++                            onPicked: value => root.mode = value
++                        }
++                        Hint {
++                            text: root.mode === "extend"
++                                  ? qsTr("A new monitor is created next to your screen and streamed to the iPad. In the screen-share picker choose the OpenDisplay monitor.")
++                                  : qsTr("The iPad shows your screen as it is. In the screen-share picker choose your screen.")
++                        }
++
++                        SectionLabel { text: qsTr("Screen") }
++                        RowLayout {
++                            Controls.ComboBox {
++                                Layout.preferredWidth: Kirigami.Units.gridUnit * 14
++                                model: root.controller.monitors
++                                currentIndex: Math.max(0, root.controller.monitors.indexOf(root.monitor))
++                                onActivated: root.monitor = currentText
++                                onModelChanged: if (root.monitor === "" && count > 0) root.monitor = textAt(0)
++                            }
++                            Controls.ToolButton {
++                                icon.name: "view-refresh"
++                                onClicked: root.controller.refreshMonitors()
++                                Controls.ToolTip.text: qsTr("Refresh screens")
++                                Controls.ToolTip.visible: hovered
++                            }
++                        }
++
++                        ColumnLayout {
++                            visible: root.mode === "extend"
++                            Layout.fillWidth: true
++                            spacing: Kirigami.Units.smallSpacing
++
++                            SectionLabel { text: qsTr("Place the iPad on the") }
++                            Choice {
++                                current: root.extendTo
++                                options: [{ "text": qsTr("Left"), "value": "left" },
++                                          { "text": qsTr("Right"), "value": "right" },
++                                          { "text": qsTr("Top"), "value": "top" },
++                                          { "text": qsTr("Bottom"), "value": "bottom" }]
++                                onPicked: value => root.extendTo = value
++                            }
++                            SectionLabel { text: qsTr("Align to") }
++                            Choice {
++                                current: root.alignTo
++                                options: (root.extendTo === "left" || root.extendTo === "right")
++                                         ? [{ "text": qsTr("Top"), "value": "top" },
++                                            { "text": qsTr("Center"), "value": "center" },
++                                            { "text": qsTr("Bottom"), "value": "bottom" }]
++                                         : [{ "text": qsTr("Left"), "value": "left" },
++                                            { "text": qsTr("Center"), "value": "center" },
++                                            { "text": qsTr("Right"), "value": "right" }]
++                                onPicked: value => root.alignTo = value
++                            }
++
++                            SectionLabel { text: qsTr("Virtual monitor") }
++                            GridLayout {
++                                columns: 2
++                                columnSpacing: Kirigami.Units.largeSpacing
++                                Controls.Label { text: qsTr("Aspect ratio") }
++                                Controls.ComboBox {
++                                    id: aspectRatioBox
++                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 14
++                                    model: ["iPad", "16:9", "16:10", "4:3", "3:2", "21:9"]
++                                }
++                                Controls.Label { text: qsTr("Resolution") }
++                                Controls.ComboBox {
++                                    id: resolutionBox
++                                    editable: true
++                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 14
++                                    model: ["", "2420x1668", "2048x1416", "1920x1328", "1210x834"]
++                                }
++                                Controls.Label { text: qsTr("Scale") }
++                                Controls.TextField {
++                                    id: scaleField
++                                    placeholderText: qsTr("Automatic")
++                                    inputMethodHints: Qt.ImhFormattedNumbersOnly
++                                    Layout.preferredWidth: Kirigami.Units.gridUnit * 8
++                                }
++                                Controls.Label { text: qsTr("Refresh rate") }
++                                Choice {
++                                    current: root.refresh
++                                    options: [{ "text": qsTr("Auto"), "value": 0 },
++                                              { "text": "60 Hz", "value": 60 },
++                                              { "text": "90 Hz", "value": 90 },
++                                              { "text": "120 Hz", "value": 120 }]
++                                    onPicked: value => root.refresh = value
++                                }
++                            }
++                            Hint { text: qsTr("Empty resolution matches the iPad's native panel. Auto refresh follows the frame rate below.") }
++                        }
++
++                        SectionLabel { text: qsTr("Quality") }
++                        Choice {
++                            current: root.quality
++                            options: [{ "text": qsTr("Fast"), "value": "fast" },
++                                      { "text": qsTr("Balanced"), "value": "balanced" },
++                                      { "text": qsTr("Sharp"), "value": "sharp" }]
++                            onPicked: value => { root.quality = value; bitrateSpin.value = root.qualities[value].mbps }
++                        }
++                        Hint { text: qsTr("Software H.264 (this Mac has no GPU video encoder). Sharp needs a cable or a very good Wi-Fi link.") }
++
++                        SectionLabel { text: qsTr("Frame rate") }
++                        Choice {
++                            current: root.fps
++                            options: [{ "text": "30", "value": 30 },
++                                      { "text": "60", "value": 60 },
++                                      { "text": "120", "value": 120 }]
++                            onPicked: value => root.fps = value
++                        }
++                        Hint {
++                            visible: root.fps > 60
++                            text: qsTr("120 fps is experimental: in testing the stream still ran at about 60.")
++                        }
++
++                        SectionLabel { text: qsTr("Encoded size") }
++                        Choice {
++                            current: root.encodedScale
++                            options: [{ "text": "100%", "value": 1.0 },
++                                      { "text": "75%", "value": 0.75 },
++                                      { "text": "50%", "value": 0.5 }]
++                            onPicked: value => root.encodedScale = value
++                        }
++
++                        SectionLabel { text: qsTr("Input") }
++                        Controls.CheckBox {
++                            text: qsTr("Touch and Apple Pencil control the pointer (hover moves it, contact clicks)")
++                            checked: root.forwardInput
++                            onToggled: root.forwardInput = checked
++                        }
++
++                        Controls.CheckBox {
++                            id: advancedToggle
++                            Layout.topMargin: Kirigami.Units.largeSpacing
++                            text: qsTr("Advanced")
++                        }
++                        GridLayout {
++                            visible: advancedToggle.checked
++                            columns: 2
++                            columnSpacing: Kirigami.Units.largeSpacing
++                            Controls.Label { text: qsTr("Bitrate (Mbit/s)") }
++                            Controls.SpinBox { id: bitrateSpin; from: 1; to: 200; value: 30 }
++                            Controls.Label { text: qsTr("Desktop") }
++                            Controls.ComboBox {
++                                id: compositorBox
++                                textRole: "text"
++                                valueRole: "value"
++                                model: [{ "text": qsTr("Automatic"), "value": "auto" },
++                                        { "text": "Hyprland", "value": "hyprland" },
++                                        { "text": "KDE", "value": "kde" }]
++                            }
++                            Controls.Label { text: qsTr("Screen size (mm)") }
++                            Controls.TextField { id: referenceSizeField; placeholderText: qsTr("e.g. 366.2x228.9") }
++                            Controls.Label { text: qsTr("iPad size (mm)") }
++                            Controls.TextField { id: receiverSizeField; placeholderText: qsTr("e.g. 232.8x160.5") }
++                            Controls.Label { text: qsTr("Diagnostics") }
++                            Controls.CheckBox {
++                                text: qsTr("Verbose log")
++                                checked: root.verbose
++                                onToggled: root.verbose = checked
++                            }
++                        }
++                        Item { Layout.preferredHeight: Kirigami.Units.largeSpacing }
++                    }
+                 }
++
++                Controls.Label {
++                    Layout.fillWidth: true
++                    text: root.controller.detail
++                    elide: Text.ElideRight
++                    color: Kirigami.Theme.disabledTextColor
++                }
++            }
++        }
++    }
++
++    Kirigami.OverlaySheet {
++        id: logSheet
++        title: qsTr("Log")
++        implicitWidth: Kirigami.Units.gridUnit * 40
++        Controls.ScrollView {
++            implicitHeight: Kirigami.Units.gridUnit * 20
++            implicitWidth: Kirigami.Units.gridUnit * 38
++            Controls.TextArea {
++                readOnly: true
++                wrapMode: Text.Wrap
++                font.family: "monospace"
++                text: root.controller.log === "" ? qsTr("No log yet.") : root.controller.log
++                onTextChanged: cursorPosition = length
+             }
+         }
+     }
+diff --git i/Linux/include/opendisplay/ffmpeg_encoder.hpp w/Linux/include/opendisplay/ffmpeg_encoder.hpp
+index 1158f2b..5673400 100644
+--- i/Linux/include/opendisplay/ffmpeg_encoder.hpp
++++ w/Linux/include/opendisplay/ffmpeg_encoder.hpp
+@@ -22,6 +22,7 @@ struct EncoderConfig {
+     int outputHeight = 0;
+     int fps = 60;
+     int bitrate = 18'000'000;
++    std::string preset = "ultrafast";
+ };
+ 
+ /// Low-latency FFmpeg subprocess adapter. Capture threads only replace a
+diff --git i/Linux/include/opendisplay/session.hpp w/Linux/include/opendisplay/session.hpp
+index 88eecb9..a018205 100644
+--- i/Linux/include/opendisplay/session.hpp
++++ w/Linux/include/opendisplay/session.hpp
+@@ -9,15 +9,22 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <cstdint>
+ #include <deque>
+ #include <mutex>
+ #include <memory>
+ #include <optional>
++#include <stdexcept>
+ #include <string>
+ #include <thread>
+ 
+ namespace od {
+ 
++/// The receiver could not be reached or did not answer; safe to retry (nothing was shown to the user).
++struct TransportError : std::runtime_error {
++    using std::runtime_error::runtime_error;
++};
++
+ class Session {
+ public:
+     Session(Options options, std::unique_ptr<DesktopBackend> desktop);
+@@ -41,18 +48,33 @@ private:
+     };
+ 
+     void receiveLoop();
++    /// Connects, starts the receive thread and waits for the receiver's hello.
++    PhoneInfo openTransport(const Endpoint& endpoint, std::chrono::milliseconds helloTimeout);
++    /// Closes the socket and joins the receive thread; the pipeline keeps running.
++    void closeTransport();
++    /// Returns false once the reconnect window has passed.
++    bool reconnect(std::chrono::steady_clock::time_point now);
+     void startPipeline(const PhoneInfo& phone);
+     void stopPipeline();
+     bool send(std::string_view payload);
+     void queue(Event event);
+ 
+     Options options_;
++    Endpoint endpoint_;
+     Socket socket_;
+     std::unique_ptr<DesktopBackend> desktop_;
+     PipeWireCapture capture_;
+     FfmpegEncoder encoder_;
+     std::thread receiver_;
+     std::atomic_bool connected_ = false;
++    std::atomic_bool receiverClosed_ = false;
++    std::atomic<std::int64_t> lastReceiveMs_ = 0;
++    std::atomic<int> capturedFrames_ = 0;
++    std::atomic<int> sentFrames_ = 0;
++    std::chrono::steady_clock::time_point statsSince_{};
++    bool reconnecting_ = false;
++    std::chrono::steady_clock::time_point lostAt_{};
++    std::chrono::steady_clock::time_point nextAttempt_{};
+     std::mutex sendMutex_;
+     std::mutex stateMutex_;
+     std::condition_variable helloCondition_;
+@@ -63,6 +85,7 @@ private:
+     std::chrono::steady_clock::time_point reconfigureAfter_{};
+     bool pipelineRunning_ = false;
+     bool reconfigurePending_ = false;
++    bool pencilDown_ = false;
+ };
+ 
+ }  // namespace od
+diff --git i/Linux/include/opendisplay/socket.hpp w/Linux/include/opendisplay/socket.hpp
+index b437100..71333d2 100644
+--- i/Linux/include/opendisplay/socket.hpp
++++ w/Linux/include/opendisplay/socket.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "opendisplay/types.hpp"
+ 
++#include <chrono>
+ #include <cstddef>
+ #include <memory>
+ #include <span>
+@@ -30,7 +31,10 @@ private:
+     int fd_ = -1;
+ };
+ 
+-Socket connectTcp(const std::string& host, std::uint16_t port);
+-Socket connectUsb(int deviceHandle, std::uint16_t port);
++/// A zero timeout blocks until the kernel gives up on the connection attempt.
++Socket connectTcp(const std::string& host, std::uint16_t port,
++                  std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
++Socket connectUsb(int deviceHandle, std::uint16_t port,
++                  std::chrono::milliseconds retryFor = std::chrono::seconds(3));
+ 
+ }  // namespace od
+diff --git i/Linux/include/opendisplay/types.hpp w/Linux/include/opendisplay/types.hpp
+index 702a68d..f40eba0 100644
+--- i/Linux/include/opendisplay/types.hpp
++++ w/Linux/include/opendisplay/types.hpp
+@@ -30,12 +30,26 @@ struct PhysicalSize {
+     double heightMm = 0;
+ };
+ 
++struct AspectRatio {
++    double width = 0.0;
++    double height = 0.0;
++
++    double ratio() const {
++        return (width > 0.0 && height > 0.0) ? (width / height) : 0.0;
++    }
++
++    bool operator==(const AspectRatio& other) const {
++        return std::abs(ratio() - other.ratio()) < 1e-6;
++    }
++};
++
+ struct DisplayOptions {
+     std::string referenceMonitor;
+     ExtendDirection extendTo = ExtendDirection::Right;
+     AlignDirection alignTo = AlignDirection::Bottom;
+     std::optional<Size> virtualResolution;
+     std::optional<double> virtualScale;
++    std::optional<AspectRatio> aspectRatio;
+     std::optional<Rect> referenceGeometry;
+     std::optional<Size> referenceResolution;
+     std::optional<double> referenceScale;
+@@ -97,9 +111,20 @@ struct Options {
+     std::string vaapiDevice = "/dev/dri/renderD128";
+     int fps = 60;
+     int bitrate = 18'000'000;
++    std::string preset = "ultrafast";
+     double scale = 1.0;
+     DisplayOptions display;
+     bool input = true;
++    bool pencilHover = true;
++    /// Keep the screen and capture alive this long after the link drops while reconnecting (0 = exit).
++    int reconnectSeconds = 0;
++    /// Wi-Fi receiver to fall back to when USB is missing or drops.
++    std::string fallbackHost;
++    std::uint16_t fallbackPort = 9000;
++    /// USB receiver (UDID) to fall back to when Wi-Fi is missing or drops.
++    std::string fallbackUdid;
++    /// After a drop, retry the original transport before the fallback (default: switch to the other one first).
++    bool preferPrimary = false;
+     bool listDevices = false;
+     bool verbose = false;
+ };
+diff --git i/Linux/include/opendisplay/wire.hpp w/Linux/include/opendisplay/wire.hpp
+index 5dcf9de..146fd88 100644
+--- i/Linux/include/opendisplay/wire.hpp
++++ w/Linux/include/opendisplay/wire.hpp
+@@ -12,7 +12,7 @@
+ 
+ namespace od::wire {
+ 
+-constexpr int protocolVersion = 2;
++constexpr int protocolVersion = 3;
+ constexpr int minSupportedPeer = 1;
+ constexpr std::uint32_t maxControlSize = 1U << 20U;
+ 
+diff --git i/Linux/src/display_layout.cpp w/Linux/src/display_layout.cpp
+index a31dfe9..26bc33e 100644
+--- i/Linux/src/display_layout.cpp
++++ w/Linux/src/display_layout.cpp
+@@ -179,7 +179,22 @@ DisplayLayout planDisplayLayout(const DisplayOutput& detectedReference,
+     }
+     scale = quantizedScale(scale);
+ 
+-    const Size requestedResolution = options.virtualResolution.value_or(receiverPixels);
++    Size requestedResolution = receiverPixels;
++    if (options.virtualResolution) {
++        requestedResolution = *options.virtualResolution;
++    } else if (options.aspectRatio && options.aspectRatio->ratio() > 0.0) {
++        const double targetAr = options.aspectRatio->ratio();
++        const double receiverAr = static_cast<double>(receiverPixels.width) / receiverPixels.height;
++        if (targetAr >= receiverAr) {
++            const int width = receiverPixels.width;
++            const int height = std::max(2, static_cast<int>(std::lround(width / targetAr / 2.0)) * 2);
++            requestedResolution = {.width = width, .height = height};
++        } else {
++            const int height = receiverPixels.height;
++            const int width = std::max(2, static_cast<int>(std::lround(height * targetAr / 2.0)) * 2);
++            requestedResolution = {.width = width, .height = height};
++        }
++    }
+     const Size resolution = compatibleResolution(requestedResolution, scale, modePolicy);
+     const int logicalWidth = static_cast<int>(std::lround(resolution.width / scale));
+     const int logicalHeight = static_cast<int>(std::lround(resolution.height / scale));
+diff --git i/Linux/src/ffmpeg_encoder.cpp w/Linux/src/ffmpeg_encoder.cpp
+index 6f25488..26638f6 100644
+--- i/Linux/src/ffmpeg_encoder.cpp
++++ w/Linux/src/ffmpeg_encoder.cpp
+@@ -165,8 +165,17 @@ EncoderKind FfmpegEncoder::chooseEncoder() const {
+ }
+ 
+ std::vector<std::string> FfmpegEncoder::arguments(const VideoFormat& input) const {
+-    const int outputWidth = config_.outputWidth > 0 ? config_.outputWidth : input.width;
+-    const int outputHeight = config_.outputHeight > 0 ? config_.outputHeight : input.height;
++    // Keep the source's shape and never upscale: the receiver aspect-fits the video and maps touches in
++    // video coordinates, so forcing the receiver's own size stretched mirrored screens of another shape
++    // and spent encoder time on pixels that carry no detail.
++    const int boxWidth = config_.outputWidth > 0 ? config_.outputWidth : input.width;
++    const int boxHeight = config_.outputHeight > 0 ? config_.outputHeight : input.height;
++    const double fit = std::min({1.0, static_cast<double>(boxWidth) / std::max(1, input.width),
++                                 static_cast<double>(boxHeight) / std::max(1, input.height)});
++    const int outputWidth = std::max(2, static_cast<int>(input.width * fit) & ~1);
++    const int outputHeight = std::max(2, static_cast<int>(input.height * fit) & ~1);
++    log("Encoding " + std::to_string(outputWidth) + 'x' + std::to_string(outputHeight) + " from "
++        + std::to_string(input.width) + 'x' + std::to_string(input.height));
+     const std::string size = std::to_string(input.width) + "x" + std::to_string(input.height);
+     const std::string rate = std::to_string(std::max(1, config_.fps));
+     std::vector<std::string> args{
+@@ -181,18 +190,22 @@ std::vector<std::string> FfmpegEncoder::arguments(const VideoFormat& input) cons
+     });
+ 
+     const std::string scale = "scale=" + std::to_string(outputWidth) + ':'
+-        + std::to_string(outputHeight) + ":flags=fast_bilinear";
++        + std::to_string(outputHeight)
++        + ":flags=fast_bilinear:in_range=full:out_range=tv"
++          ":out_color_matrix=bt709";
+     if (selected_ == EncoderKind::Vaapi) {
+         args.insert(args.end(), {"-vf", scale + ",format=nv12,hwupload", "-c:v", "h264_vaapi"});
+     } else if (selected_ == EncoderKind::Nvenc) {
+         args.insert(args.end(), {"-vf", scale, "-c:v", "h264_nvenc", "-preset", "p1",
+                                  "-tune", "ull", "-delay", "0"});
+     } else {
+-        args.insert(args.end(), {"-vf", scale, "-c:v", "libx264", "-preset", "ultrafast",
+-                                 "-tune", "zerolatency",
++        args.insert(args.end(), {"-vf", scale, "-c:v", "libx264", "-preset", config_.preset,
++                                 "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+                                  "-x264-params", "repeat-headers=1:aud=1"});
+     }
+     args.insert(args.end(), {
++        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
++        "-color_range", "tv",
+         "-bf", "0", "-g", std::to_string(std::max(config_.fps * 60, config_.fps)),
+         "-b:v", std::to_string(config_.bitrate), "-maxrate", std::to_string(config_.bitrate),
+         "-bufsize", std::to_string(std::max(config_.bitrate / 2, 1)),
+diff --git i/Linux/src/hyprland_portal.cpp w/Linux/src/hyprland_portal.cpp
+index a449508..0bebba3 100644
+--- i/Linux/src/hyprland_portal.cpp
++++ w/Linux/src/hyprland_portal.cpp
+@@ -8,14 +8,33 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <optional>
+ #include <stdexcept>
+ #include <utility>
++#include <vector>
+ 
+ namespace od {
+ namespace {
+ 
+ constexpr auto screenCastInterface = "org.freedesktop.portal.ScreenCast";
+ 
++// The portal reply carries the chosen monitor's size but not its name. Match it against the outputs
++// (logical or pixel size) so capture and input follow whatever was picked in the chooser.
++std::optional<DisplayOutput> pickedOutput(const std::vector<DisplayOutput>& outputs, const int width,
++                                          const int height) {
++    if (width <= 0 || height <= 0) return std::nullopt;
++    std::optional<DisplayOutput> match;
++    for (const auto& output : outputs) {
++        const bool sameSize = (output.logicalGeometry.width == width
++                               && output.logicalGeometry.height == height)
++            || (output.resolution.width == width && output.resolution.height == height);
++        if (!output.enabled || !sameSize) continue;
++        if (match) return std::nullopt;  // two outputs of that size: keep the requested one
++        match = output;
++    }
++    return match;
++}
++
+ }  // namespace
+ 
+ HyprlandPortal::HyprlandPortal(QObject* parent) : QObject(parent), portal_(this) {}
+@@ -70,9 +89,11 @@ PortalCapture HyprlandPortal::start(const DesktopRequest& request) {
+                 + std::to_string(layout.resolution.height) + '@'
+                 + std::to_string(layout.refreshRate) + ", scale "
+                 + std::to_string(layout.scale));
+-            log("In the screen-sharing dialog, select monitor " + virtualOutputName_ + '.');
++            log("In the screen-sharing dialog, pick " + virtualOutputName_
++                + " to extend, or any other screen to mirror it.");
+         } else {
+-            log("In the screen-sharing dialog, select monitor " + reference.name + '.');
++            log("In the screen-sharing dialog, pick the screen to mirror (" + reference.name
++                + " is the default).");
+             captureWidth = reference.resolution.width;
+             captureHeight = reference.resolution.height;
+             captureLogicalWidth = reference.logicalGeometry.width;
+@@ -113,14 +134,38 @@ PortalCapture HyprlandPortal::start(const DesktopRequest& request) {
+         const auto started = portal_.request(
+             screenCastInterface, QStringLiteral("Start"),
+             {QVariant::fromValue(QDBusObjectPath(sessionPath_)), QString()}, {});
+-        const auto parsed = XdgPortal::firstStream(
+-            started.value(QStringLiteral("streams")),
+-            std::max(1, captureWidth), std::max(1, captureHeight));
++        const auto parsed = XdgPortal::firstStream(started.value(QStringLiteral("streams")), 0, 0);
+         if (!parsed) {
+             throw std::runtime_error("portal did not return a PipeWire stream");
+         }
+         auto stream = *parsed;
+-        if (request.mode == CaptureMode::Extend) {
++        const auto picked = pickedOutput(outputs_.outputs(), stream.logicalWidth,
++                                         stream.logicalHeight);
++        debug("Portal stream size " + std::to_string(stream.logicalWidth) + 'x'
++              + std::to_string(stream.logicalHeight) + " matches "
++              + (picked ? picked->name : std::string("no single output")));
++        if (picked && picked->name != inputOutputName) {
++            // One flow for mirror and extend: whichever screen was chosen is the one streamed.
++            if (outputCreated_) {
++                log("Sharing " + picked->name + " (mirror); removing the unused virtual monitor "
++                    + virtualOutputName_);
++                outputs_.remove(virtualOutputName_);
++                outputCreated_ = false;
++                virtualOutputName_.clear();
++                outputs_.reload();
++                referencePinned_ = false;
++            } else {
++                log("Sharing " + picked->name);
++            }
++            inputOutputName = picked->name;
++            captureWidth = picked->resolution.width;
++            captureHeight = picked->resolution.height;
++            captureLogicalWidth = picked->logicalGeometry.width;
++            captureLogicalHeight = picked->logicalGeometry.height;
++        } else if (outputCreated_) {
++            log("Sharing the virtual monitor " + virtualOutputName_ + " (extend)");
++        }
++        if (picked || outputCreated_ || stream.logicalWidth <= 0 || stream.logicalHeight <= 0) {
+             stream.logicalWidth = captureLogicalWidth;
+             stream.logicalHeight = captureLogicalHeight;
+         }
+diff --git i/Linux/src/main.cpp w/Linux/src/main.cpp
+index 4467aae..b79d35a 100644
+--- i/Linux/src/main.cpp
++++ w/Linux/src/main.cpp
+@@ -18,6 +18,9 @@
+ #include <memory>
+ #include <stdexcept>
+ #include <string>
++#include <thread>
++#include <unistd.h>
++#include <vector>
+ 
+ namespace {
+ 
+@@ -126,6 +129,30 @@ double displayScale(const QString& value, const std::string& option) {
+     return result;
+ }
+ 
++std::optional<od::AspectRatio> aspectRatio(const QString& value, const std::string& option) {
++    const QString trimmed = value.trimmed().toLower();
++    if (trimmed.isEmpty() || trimmed == QStringLiteral("ipad")
++        || trimmed == QStringLiteral("native") || trimmed == QStringLiteral("auto")) {
++        return std::nullopt;
++    }
++    static const QRegularExpression rx(
++        QStringLiteral(R"(^(\d+(?:\.\d+)?)\s*[:/xX]\s*(\d+(?:\.\d+)?)$)"));
++    const auto match = rx.match(trimmed);
++    if (match.hasMatch()) {
++        const double w = match.captured(1).toDouble();
++        const double h = match.captured(2).toDouble();
++        if (w > 0.0 && h > 0.0) {
++            return od::AspectRatio{.width = w, .height = h};
++        }
++    }
++    bool ok = false;
++    const double val = trimmed.toDouble(&ok);
++    if (ok && val > 0.0) {
++        return od::AspectRatio{.width = val, .height = 1.0};
++    }
++    throw std::runtime_error(option + " must be an aspect ratio like 16:9, 16:10, 4:3, 3:2, or 'ipad'");
++}
++
+ int positiveInt(const QCommandLineParser& parser, const QCommandLineOption& option) {
+     bool valid = false;
+     const int result = parser.value(option).toInt(&valid);
+@@ -175,6 +202,8 @@ int main(int argc, char* argv[]) {
+     const QCommandLineOption fpsOption("fps", "Maximum frame rate.", "fps", "60");
+     const QCommandLineOption bitrateOption("bitrate", "H.264 bitrate in bits/second.",
+                                             "bps", "18000000");
++    const QCommandLineOption presetOption("preset",
++        "x264 speed preset: ultrafast, superfast, veryfast, faster, fast, medium.", "name", "ultrafast");
+     const QCommandLineOption scaleOption("scale", "Encoded resolution multiplier.", "factor",
+                                           "1.0");
+     const QCommandLineOption referenceOption("reference-monitor",
+@@ -186,6 +215,8 @@ int main(int argc, char* argv[]) {
+         "Align its perpendicular edge: top/bottom/left/right/center.", "edge", "bottom");
+     const QCommandLineOption virtualResolutionOption("virtual-resolution",
+         "Override the receiver-native virtual mode.", "WIDTHxHEIGHT");
++    const QCommandLineOption aspectRatioOption({"aspect-ratio", "aspect"},
++        "Aspect ratio for the virtual monitor: ipad, 16:9, 16:10, 4:3, 3:2, 21:9.", "ratio");
+     const QCommandLineOption displayScaleOption({"display-scale", "virtual-scale"},
+         "Override the auto-selected virtual output scale.", "factor");
+     const QCommandLineOption virtualRefreshOption("virtual-refresh",
+@@ -201,17 +232,62 @@ int main(int argc, char* argv[]) {
+     const QCommandLineOption receiverSizeOption({"ipad-size-mm", "receiver-size-mm"},
+         "Receiver panel dimensions for physical-DPI auto scaling.", "WIDTHxHEIGHT");
+     const QCommandLineOption noInputOption("no-input", "Do not request pointer control.");
++    const QCommandLineOption noPencilHoverOption("no-pencil-hover",
++        "Ignore Apple Pencil hover/proximity pointer moves (still clicks on contact).");
++    const QCommandLineOption reconnectOption("reconnect",
++        "After the link drops, keep the screen and capture and reconnect for up to this many seconds "
++        "(0 = exit).", "seconds", "0");
++    const QCommandLineOption fallbackOption("fallback-host",
++        "Wi-Fi receiver (host or host:port) to use when USB is unavailable or drops.", "address");
++    const QCommandLineOption preferPrimaryOption("prefer-primary",
++        "After a drop, retry the original transport before the fallback.");
++    const QCommandLineOption fallbackUdidOption("fallback-udid",
++        "USB receiver (UDID) to use when Wi-Fi is unavailable or drops.", "udid");
+     const QCommandLineOption listOption({"l", "list"}, "List visible Wi-Fi and USB receivers.");
+     const QCommandLineOption verboseOption("verbose", "Enable diagnostic logging.");
++    const QCommandLineOption receiverOption({"receiver", "receive"},
++        "Act as an external display target for another OpenDisplay sender.");
++    const QCommandLineOption fullscreenOption("fullscreen",
++        "Open receiver in fullscreen mode.");
++    const QCommandLineOption rxNameOption("name",
++        "Advertised device name for receiver mode.", "name");
+     parser.addOptions({transportOption, hostOption, portOption, serviceOption, udidOption,
+-                       modeOption, encoderOption, compositorOption, vaapiOption, fpsOption, bitrateOption,
++                       modeOption, encoderOption, compositorOption, vaapiOption, fpsOption, bitrateOption, presetOption,
+                        scaleOption, referenceOption, extendOption, alignOption,
+-                       virtualResolutionOption, displayScaleOption, virtualRefreshOption,
++                       virtualResolutionOption, aspectRatioOption, displayScaleOption, virtualRefreshOption,
+                        referenceGeometryOption, referenceResolutionOption,
+                        referenceScaleOption, referenceSizeOption, receiverSizeOption,
+-                       noInputOption, listOption, verboseOption});
++                       noInputOption, noPencilHoverOption, reconnectOption, fallbackOption, fallbackUdidOption, preferPrimaryOption, listOption, verboseOption,
++                       receiverOption, fullscreenOption, rxNameOption});
+     parser.process(application);
+ 
++    if (parser.isSet(receiverOption)) {
++        std::vector<std::string> args = {"python3", "/home/m1-max/Work/opendisplay-gui/receiver.py"};
++        if (parser.isSet(portOption)) {
++            args.push_back("--port");
++            args.push_back(parser.value(portOption).toStdString());
++        }
++        if (parser.isSet(fpsOption)) {
++            args.push_back("--fps");
++            args.push_back(parser.value(fpsOption).toStdString());
++        }
++        if (parser.isSet(rxNameOption)) {
++            args.push_back("--name");
++            args.push_back(parser.value(rxNameOption).toStdString());
++        }
++        if (parser.isSet(fullscreenOption)) {
++            args.push_back("--fullscreen");
++        }
++        std::vector<char*> c_args;
++        for (auto& a : args) {
++            c_args.push_back(a.data());
++        }
++        c_args.push_back(nullptr);
++        execvp("python3", c_args.data());
++        std::cerr << "opendisplay-linux: could not run receiver.py\n";
++        return 1;
++    }
++
+     try {
+         od::Options options;
+         options.transport = transport(parser.value(transportOption));
+@@ -229,6 +305,7 @@ int main(int argc, char* argv[]) {
+         options.vaapiDevice = parser.value(vaapiOption).toStdString();
+         options.fps = positiveInt(parser, fpsOption);
+         options.bitrate = positiveInt(parser, bitrateOption);
++        options.preset = parser.value(presetOption).toStdString();
+         bool scaleValid = false;
+         options.scale = parser.value(scaleOption).toDouble(&scaleValid);
+         if (!scaleValid || options.scale <= 0 || options.scale > 1) {
+@@ -248,6 +325,10 @@ int main(int argc, char* argv[]) {
+             options.display.virtualResolution = size(
+                 parser.value(virtualResolutionOption), "--virtual-resolution");
+         }
++        if (parser.isSet(aspectRatioOption)) {
++            options.display.aspectRatio = aspectRatio(
++                parser.value(aspectRatioOption), "--aspect-ratio");
++        }
+         if (parser.isSet(displayScaleOption)) {
+             options.display.virtualScale = displayScale(
+                 parser.value(displayScaleOption), "--display-scale");
+@@ -275,6 +356,29 @@ int main(int argc, char* argv[]) {
+                 parser.value(receiverSizeOption), "--ipad-size-mm");
+         }
+         options.input = !parser.isSet(noInputOption);
++        options.pencilHover = !parser.isSet(noPencilHoverOption);
++        {
++            bool valid = false;
++            options.reconnectSeconds = parser.value(reconnectOption).toInt(&valid);
++            if (!valid || options.reconnectSeconds < 0) {
++                throw std::runtime_error("--reconnect must be 0 or a positive number of seconds");
++            }
++        }
++        options.fallbackUdid = parser.value(fallbackUdidOption).toStdString();
++        options.preferPrimary = parser.isSet(preferPrimaryOption);
++        if (parser.isSet(fallbackOption)) {
++            const auto value = parser.value(fallbackOption);
++            const auto colon = value.lastIndexOf(QLatin1Char(':'));
++            options.fallbackHost = (colon > 0 ? value.left(colon) : value).toStdString();
++            if (colon > 0) {
++                bool valid = false;
++                const int fallbackPort = value.mid(colon + 1).toInt(&valid);
++                if (!valid || fallbackPort <= 0 || fallbackPort > 65'535) {
++                    throw std::runtime_error("--fallback-host port must be between 1 and 65535");
++                }
++                options.fallbackPort = static_cast<std::uint16_t>(fallbackPort);
++            }
++        }
+         options.listDevices = parser.isSet(listOption);
+         options.verbose = parser.isSet(verboseOption);
+         od::verboseLogging = options.verbose;
+@@ -297,11 +401,61 @@ int main(int argc, char* argv[]) {
+             return 0;
+         }
+ 
+-        const auto endpoint = od::chooseEndpoint(options);
+-        od::Session session(options, od::makeDesktopBackend(options.compositor));
+-        session.start(endpoint);
+         std::signal(SIGINT, handleSignal);
+         std::signal(SIGTERM, handleSignal);
++        const od::Endpoint wifiFallback{.kind = od::TransportKind::Wifi, .name = options.fallbackHost,
++                                        .host = options.fallbackHost, .port = options.fallbackPort,
++                                        .udid = {}, .usbHandle = -1};
++        od::Session session(options, od::makeDesktopBackend(options.compositor));
++        // Connection failures before anything is shown are retried for the --reconnect window,
++        // alternating USB and the Wi-Fi fallback. Failures after the hello (e.g. a cancelled screen
++        // picker) are not retried.
++        const auto retryUntil = std::chrono::steady_clock::now()
++            + std::chrono::seconds(options.reconnectSeconds);
++        // The other transport of the same receiver: Wi-Fi behind USB, or USB behind Wi-Fi.
++        const bool usbPrimary = options.host.empty() && options.transport == od::TransportKind::Usb;
++        const auto fallbackEndpoint = [&]() -> od::Endpoint {
++            if (usbPrimary) return wifiFallback;
++            std::vector<od::Endpoint> devices;
++            try {
++                devices = od::discoverUsb(std::chrono::seconds(3));
++            } catch (const std::exception& error) {
++                throw od::TransportError(error.what());
++            }
++            for (auto device : devices) {
++                if (device.udid == options.fallbackUdid) {
++                    device.port = options.port;
++                    return device;
++                }
++            }
++            throw od::TransportError("USB receiver " + options.fallbackUdid + " is not in usbmuxd");
++        };
++        const bool haveFallback = usbPrimary ? !options.fallbackHost.empty() : !options.fallbackUdid.empty();
++        bool useFallback = false;
++        for (;;) {
++            try {
++                od::Endpoint endpoint;
++                if (useFallback) {
++                    endpoint = fallbackEndpoint();
++                } else {
++                    try {
++                        endpoint = od::chooseEndpoint(options);
++                    } catch (const std::exception& error) {
++                        if (options.fallbackHost.empty()) throw od::TransportError(error.what());
++                        od::log(std::string("USB unavailable (") + error.what() + "); using Wi-Fi "
++                                + options.fallbackHost);
++                        endpoint = wifiFallback;
++                    }
++                }
++                session.start(endpoint);
++                break;
++            } catch (const od::TransportError& error) {
++                if (interrupted.load() || std::chrono::steady_clock::now() >= retryUntil) throw;
++                od::log(std::string("Could not connect (") + error.what() + "); retrying…");
++                useFallback = !useFallback && haveFallback;
++                std::this_thread::sleep_for(std::chrono::seconds(1));
++            }
++        }
+         QTimer timer;
+         QObject::connect(&timer, &QTimer::timeout, &application, [&] {
+             try {
+diff --git i/Linux/src/session.cpp w/Linux/src/session.cpp
+index 1a18b98..f15560f 100644
+--- i/Linux/src/session.cpp
++++ w/Linux/src/session.cpp
+@@ -1,5 +1,6 @@
+ #include "opendisplay/session.hpp"
+ 
++#include "opendisplay/discovery.hpp"
+ #include "opendisplay/log.hpp"
+ #include "opendisplay/wire.hpp"
+ 
+@@ -10,6 +11,7 @@
+ #include <array>
+ #include <chrono>
+ #include <cmath>
++#include <functional>
+ #include <stdexcept>
+ #include <vector>
+ 
+@@ -26,31 +28,81 @@ Session::Session(Options options, std::unique_ptr<DesktopBackend> desktop)
+ 
+ Session::~Session() { stop(); }
+ 
+-void Session::start(const Endpoint& endpoint) {
+-    stop();
++namespace {
++
++std::int64_t steadyMs() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++// The receiver pings every 2 s; this much silence means the link is gone even if the socket is not.
++constexpr std::int64_t silentLinkMs = 6'000;
++
++}  // namespace
++
++PhoneInfo Session::openTransport(const Endpoint& endpoint,
++                                 const std::chrono::milliseconds helloTimeout) {
++    Socket socket;
+     if (endpoint.kind == TransportKind::Usb) {
+         log("Connecting through usbmuxd to " + endpoint.udid + "…");
+-        socket_ = connectUsb(endpoint.usbHandle, endpoint.port);
++        socket = connectUsb(endpoint.usbHandle, endpoint.port,
++                            reconnecting_ ? std::chrono::milliseconds(500) : std::chrono::seconds(3));
+     } else {
+         log("Connecting over Wi-Fi to " + endpoint.host + ':' + std::to_string(endpoint.port)
+             + "…");
+-        socket_ = connectTcp(endpoint.host, endpoint.port);
++        socket = connectTcp(endpoint.host, endpoint.port,
++                            reconnecting_ ? std::chrono::milliseconds(1500)
++                                          : std::chrono::milliseconds(5000));
+     }
++    {
++        std::lock_guard lock(sendMutex_);
++        socket_ = std::move(socket);
++    }
++    {
++        std::lock_guard lock(stateMutex_);
++        phone_.reset();
++    }
++    lastReceiveMs_.store(steadyMs());
+     connected_.store(true);
+     receiver_ = std::thread(&Session::receiveLoop, this);
+ 
+-    PhoneInfo initial;
++    std::unique_lock lock(stateMutex_);
++    const bool announced = helloCondition_.wait_for(lock, helloTimeout, [&] {
++        return phone_.has_value() || !connected_.load();
++    });
++    if (!announced || !phone_) {
++        lock.unlock();
++        closeTransport();
++        throw std::runtime_error("receiver did not send a hello message");
++    }
++    return *phone_;
++}
++
++void Session::closeTransport() {
++    connected_.store(false);
+     {
+-        std::unique_lock lock(stateMutex_);
+-        const bool announced = helloCondition_.wait_for(lock, std::chrono::seconds(15), [&] {
+-            return phone_.has_value() || !connected_.load();
+-        });
+-        if (!announced || !phone_) {
+-            lock.unlock();
+-            stop();
+-            throw std::runtime_error("receiver did not send a hello message");
+-        }
+-        initial = *phone_;
++        std::lock_guard lock(sendMutex_);
++        socket_.close();
++    }
++    helloCondition_.notify_all();
++    if (receiver_.joinable()) {
++        receiver_.join();
++    }
++}
++
++void Session::start(const Endpoint& endpoint) {
++    stop();
++    endpoint_ = endpoint;
++    receiverClosed_.store(false);
++    PhoneInfo initial;
++    try {
++        initial = openTransport(endpoint, std::chrono::seconds(15));
++    } catch (const std::exception& error) {
++        throw TransportError(error.what());
++    }
++    {
++        std::lock_guard lock(stateMutex_);
+         events_.clear();
+     }
+     if (initial.protocolVersion < wire::minSupportedPeer) {
+@@ -87,15 +139,19 @@ void Session::startPipeline(const PhoneInfo& phone) {
+             .outputHeight = outputHeight,
+             .fps = options_.fps,
+             .bitrate = options_.bitrate,
++            .preset = options_.preset,
+         }, [this](EncodedFrame frame) {
+             if (frame.annexB.empty() || !wire::containsAnnexBStartCode(frame.annexB)) {
+                 return;
+             }
+-            send(wire::videoPayload(frame, wallClockMs()));
++            if (send(wire::videoPayload(frame, wallClockMs()))) {
++                sentFrames_.fetch_add(1, std::memory_order_relaxed);
++            }
+         });
+         pipewireFdHandedOff = true;
+         capture_.start(capture.pipewireFd, capture.stream.nodeId, capture.captureWidth,
+                        capture.captureHeight, options_.fps, [this](CapturedFrame frame) {
++                           capturedFrames_.fetch_add(1, std::memory_order_relaxed);
+                            encoder_.submit(std::move(frame));
+                        });
+         pipelineRunning_ = true;
+@@ -149,6 +205,7 @@ void Session::receiveLoop() {
+         if (!socket_.readExact(std::span<char>(bytes.data(), bytes.size()))) {
+             break;
+         }
++        lastReceiveMs_.store(steadyMs());
+         const auto object = wire::parseJson(bytes);
+         if (!object) {
+             debug("Ignoring invalid JSON from receiver");
+@@ -179,6 +236,35 @@ void Session::receiveLoop() {
+                 .x = object->value(QStringLiteral("x")).toDouble(),
+                 .y = object->value(QStringLiteral("y")).toDouble(),
+             });
++        } else if (type == QStringLiteral("pencil")) {
++            // Stylus (pv 3). down/up press the button; move and hover only move the pointer, so the
++            // cursor follows the pencil while it floats above the glass and clicks only on contact.
++            const auto phase = object->value(QStringLiteral("phase")).toString();
++            const bool isDown = phase == QStringLiteral("down");
++            const bool isUp = phase == QStringLiteral("up");
++            const bool isHover = phase == QStringLiteral("hover");
++            if (isDown) pencilDown_ = true;
++            else if (isUp) pencilDown_ = false;
++            if (isDown || isUp || pencilDown_ || (options_.pencilHover && (isHover || phase == QStringLiteral("move")))) {
++                const char* mapped = isDown ? "began" : isUp ? "ended" : "moved";
++                queue(Event{
++                    .kind = EventKind::Touch,
++                    .phone = {},
++                    .phase = mapped,
++                    .x = object->value(QStringLiteral("x")).toDouble(),
++                    .y = object->value(QStringLiteral("y")).toDouble(),
++                });
++            }
++        } else if (type == QStringLiteral("proximity")) {
++            if (options_.pencilHover && object->value(QStringLiteral("entering")).toBool(true)) {
++                queue(Event{
++                    .kind = EventKind::Touch,
++                    .phone = {},
++                    .phase = "moved",
++                    .x = object->value(QStringLiteral("x")).toDouble(),
++                    .y = object->value(QStringLiteral("y")).toDouble(),
++                });
++            }
+         } else if (type == QStringLiteral("scroll")) {
+             queue(Event{.kind = EventKind::Scroll, .phone = {}, .phase = {},
+                         .x = object->value(QStringLiteral("dx")).toDouble(),
+@@ -190,6 +276,10 @@ void Session::receiveLoop() {
+             debug("Receiver stats: "
+                   + QJsonDocument(*object).toJson(QJsonDocument::Compact).toStdString());
+         } else if (type == QStringLiteral("sleeping") || type == QStringLiteral("closing")) {
++            // "closing" means the app was quit on purpose: end the session instead of reconnecting.
++            if (type == QStringLiteral("closing")) {
++                receiverClosed_.store(true);
++            }
+             log(type == QStringLiteral("sleeping") ? "Receiver went to sleep"
+                                                     : "Receiver app closed");
+             break;
+@@ -205,6 +295,17 @@ bool Session::tick() {
+     if (const auto captureError = capture_.error()) {
+         throw std::runtime_error("PipeWire capture failed: " + *captureError);
+     }
++    if (connected_.load() && steadyMs() - lastReceiveMs_.load() > silentLinkMs) {
++        log("No data from the receiver for " + std::to_string(silentLinkMs / 1000)
++            + " s; treating the link as lost");
++        connected_.store(false);
++    }
++    if (!connected_.load()) {
++        if (!pipelineRunning_ || options_.reconnectSeconds <= 0 || receiverClosed_.load()) {
++            return false;
++        }
++        return reconnect(std::chrono::steady_clock::now());
++    }
+     std::deque<Event> events;
+     {
+         std::lock_guard lock(stateMutex_);
+@@ -240,6 +341,17 @@ bool Session::tick() {
+         stopPipeline();
+         startPipeline(current);
+     }
++    if (now - statsSince_ >= std::chrono::seconds(10)) {
++        const double seconds = std::chrono::duration<double>(now - statsSince_).count();
++        if (pipelineRunning_ && statsSince_ != std::chrono::steady_clock::time_point{}) {
++            log("Video: captured " + std::to_string(std::lround(capturedFrames_.exchange(0) / seconds))
++                + " fps, sent " + std::to_string(std::lround(sentFrames_.exchange(0) / seconds)) + " fps");
++        } else {
++            capturedFrames_.store(0);
++            sentFrames_.store(0);
++        }
++        statsSince_ = now;
++    }
+     if (connected_.load() && now - lastPing_ >= std::chrono::seconds(2)) {
+         const QJsonObject ping{{QStringLiteral("type"), QStringLiteral("ping")},
+                                {QStringLiteral("encDrops"), 0},
+@@ -251,17 +363,76 @@ bool Session::tick() {
+     return connected_.load();
+ }
+ 
++bool Session::reconnect(const std::chrono::steady_clock::time_point now) {
++    if (!reconnecting_) {
++        closeTransport();
++        reconnecting_ = true;
++        lostAt_ = now;
++        nextAttempt_ = now;
++        log("Link to the receiver lost; keeping the screen and reconnecting for up to "
++            + std::to_string(options_.reconnectSeconds) + " s…");
++    }
++    if (now - lostAt_ > std::chrono::seconds(options_.reconnectSeconds)) {
++        log("Could not reconnect to the receiver");
++        reconnecting_ = false;
++        return false;
++    }
++    if (now < nextAttempt_) {
++        return true;
++    }
++    nextAttempt_ = now + std::chrono::seconds(1);
++
++    // After a drop, try the other transport first (a link that dropped once tends to keep doing it), unless
++    // --prefer-primary asks to retry the original one first.
++    std::vector<std::function<Endpoint()>> candidates;
++    const bool haveFallback = !options_.fallbackHost.empty();
++    const auto wifiFallback = [&] {
++        return Endpoint{.kind = TransportKind::Wifi, .name = options_.fallbackHost,
++                        .host = options_.fallbackHost, .port = options_.fallbackPort, .udid = {},
++                        .usbHandle = -1};
++    };
++    const auto usbAgain = [&] {
++        const auto& udid = endpoint_.kind == TransportKind::Usb ? endpoint_.udid : options_.fallbackUdid;
++        for (const auto& device : discoverUsb()) {
++            if (device.udid == udid) {
++                auto again = device;
++                again.port = endpoint_.port;
++                return again;
++            }
++        }
++        throw std::runtime_error("USB receiver is not in usbmuxd yet");
++    };
++    if (endpoint_.kind == TransportKind::Usb) {
++        candidates.emplace_back(usbAgain);
++        if (haveFallback) candidates.emplace(options_.preferPrimary ? candidates.end() : candidates.begin(), wifiFallback);
++    } else {
++        candidates.emplace_back([&] { return endpoint_; });
++        if (!options_.fallbackUdid.empty()) {
++            candidates.emplace(options_.preferPrimary ? candidates.end() : candidates.begin(), usbAgain);
++        }
++        if (haveFallback && options_.fallbackHost != endpoint_.host) candidates.emplace_back(wifiFallback);
++    }
++    for (const auto& candidate : candidates) {
++        try {
++            const auto endpoint = candidate();
++            const auto phone = openTransport(endpoint, std::chrono::seconds(4));
++            reconnecting_ = false;
++            lastPing_ = now;
++            encoder_.requestKeyframe();
++            log("Reconnected over " + std::string(endpoint.kind == TransportKind::Usb ? "USB" : "Wi-Fi")
++                + " (" + phone.device + ")");
++            return true;
++        } catch (const std::exception& error) {
++            debug(std::string("Reconnect attempt failed: ") + error.what());
++        }
++    }
++    return true;
++}
++
+ void Session::stop() {
+     stopPipeline();
+-    connected_.store(false);
+-    {
+-        std::lock_guard lock(sendMutex_);
+-        socket_.close();
+-    }
+-    helloCondition_.notify_all();
+-    if (receiver_.joinable()) {
+-        receiver_.join();
+-    }
++    closeTransport();
++    reconnecting_ = false;
+     {
+         std::lock_guard lock(stateMutex_);
+         phone_.reset();
+diff --git i/Linux/src/socket.cpp w/Linux/src/socket.cpp
+index 55f08da..8a8a4fc 100644
+--- i/Linux/src/socket.cpp
++++ w/Linux/src/socket.cpp
+@@ -3,6 +3,7 @@
+ #include <usbmuxd.h>
+ 
+ #include <arpa/inet.h>
++#include <fcntl.h>
+ #include <netdb.h>
+ #include <netinet/tcp.h>
+ #include <poll.h>
+@@ -111,7 +112,32 @@ bool Socket::writeAll(const std::string_view bytes) {
+     return true;
+ }
+ 
+-Socket connectTcp(const std::string& host, const std::uint16_t port) {
++namespace {
++
++// Non-blocking connect bounded by timeout, so a reconnect attempt to an absent host cannot stall
++// the session for the kernel's SYN retry period. The socket is returned in blocking mode.
++bool connectWithin(const int fd, const sockaddr* address, const socklen_t length,
++                   const std::chrono::milliseconds timeout) {
++    if (timeout <= std::chrono::milliseconds::zero()) {
++        return ::connect(fd, address, length) == 0;
++    }
++    const int flags = ::fcntl(fd, F_GETFL, 0);
++    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
++    bool connected = ::connect(fd, address, length) == 0;
++    if (!connected && errno == EINPROGRESS) {
++        pollfd descriptor{.fd = fd, .events = POLLOUT, .revents = 0};
++        int error = 0;
++        socklen_t errorLength = sizeof(error);
++        connected = ::poll(&descriptor, 1, static_cast<int>(timeout.count())) == 1
++            && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &errorLength) == 0 && error == 0;
++    }
++    return ::fcntl(fd, F_SETFL, flags) == 0 && connected;
++}
++
++}  // namespace
++
++Socket connectTcp(const std::string& host, const std::uint16_t port,
++                  const std::chrono::milliseconds timeout) {
+     addrinfo hints{};
+     hints.ai_family = AF_UNSPEC;
+     hints.ai_socktype = SOCK_STREAM;
+@@ -131,7 +157,7 @@ Socket connectTcp(const std::string& host, const std::uint16_t port) {
+         }
+         const int enabled = 1;
+         setsockopt(candidate.fd(), IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled));
+-        if (::connect(candidate.fd(), address->ai_addr, address->ai_addrlen) == 0) {
++        if (connectWithin(candidate.fd(), address->ai_addr, address->ai_addrlen, timeout)) {
+             connected = std::move(candidate);
+             break;
+         }
+@@ -143,8 +169,9 @@ Socket connectTcp(const std::string& host, const std::uint16_t port) {
+     return connected;
+ }
+ 
+-Socket connectUsb(const int deviceHandle, const std::uint16_t port) {
+-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
++Socket connectUsb(const int deviceHandle, const std::uint16_t port,
++                  const std::chrono::milliseconds retryFor) {
++    const auto deadline = std::chrono::steady_clock::now() + retryFor;
+     int result = -ENODEV;
+     do {
+         result = usbmuxd_connect(static_cast<std::uint32_t>(deviceHandle), port);
+diff --git i/Linux/src/wire.cpp w/Linux/src/wire.cpp
+index be379f7..5ed8088 100644
+--- i/Linux/src/wire.cpp
++++ w/Linux/src/wire.cpp
+@@ -6,6 +6,7 @@
+ #include <array>
+ #include <algorithm>
+ #include <cstring>
++#include <cstdlib>
+ 
+ namespace od::wire {
+ 
+@@ -61,7 +62,7 @@ std::optional<PhoneInfo> parseHello(const QJsonObject& object) {
+ std::string welcome() {
+     QJsonObject object{
+         {"type", "welcome"},
+-        {"pv", protocolVersion},
++        {"pv", std::getenv("OD_PV") ? std::atoi(std::getenv("OD_PV")) : protocolVersion},
+         {"min", minSupportedPeer},
+     };
+     return QJsonDocument(object).toJson(QJsonDocument::Compact).toStdString();
+diff --git i/Linux/tests/display_layout_tests.cpp w/Linux/tests/display_layout_tests.cpp
+index 3564bae..b8a4375 100644
+--- i/Linux/tests/display_layout_tests.cpp
++++ w/Linux/tests/display_layout_tests.cpp
+@@ -127,6 +127,43 @@ void derivesScaleFromPhysicalDensity() {
+     assert(std::fmod(layout.scale * 20.0, 1.0) < 0.001);
+ }
+ 
++void derivesResolutionFromAspectRatio() {
++    auto ref = monitor("1", "eDP-1");
++
++    // 16:9 on 2420x1668 iPad: wider than native (2420/1668), so fits width (2420)
++    // and height = round(2420 / (16/9)) = 1362
++    {
++        od::DisplayOptions options;
++        options.aspectRatio = od::AspectRatio{.width = 16, .height = 9};
++        const auto layout = od::planDisplayLayout(
++            ref, ipad(), options, 60, od::DisplayModePolicy::IntegerLogicalSize);
++        assert(layout.resolution.width == 2420);
++        assert(layout.resolution.height == 1362);
++    }
++
++    // 4:3 on 2420x1668 iPad: narrower/taller than native, so fits height (1668)
++    // and width = round(1668 * (4/3)) = 2224
++    {
++        od::DisplayOptions options;
++        options.aspectRatio = od::AspectRatio{.width = 4, .height = 3};
++        const auto layout = od::planDisplayLayout(
++            ref, ipad(), options, 60, od::DisplayModePolicy::IntegerLogicalSize);
++        assert(layout.resolution.width == 2224);
++        assert(layout.resolution.height == 1668);
++    }
++
++    // Explicit virtualResolution takes precedence over aspectRatio
++    {
++        od::DisplayOptions options;
++        options.aspectRatio = od::AspectRatio{.width = 16, .height = 9};
++        options.virtualResolution = od::Size{.width = 1920, .height = 1080};
++        const auto layout = od::planDisplayLayout(
++            ref, ipad(), options, 60, od::DisplayModePolicy::IntegerLogicalSize);
++        assert(layout.resolution.width == 1920);
++        assert(layout.resolution.height == 1080);
++    }
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -138,4 +175,5 @@ int main() {
+     keepsHyprlandNativeModeWhenLogicalSizeIsIntegral();
+     supportsEveryPlacementAxis();
+     derivesScaleFromPhysicalDensity();
++    derivesResolutionFromAspectRatio();
+ }

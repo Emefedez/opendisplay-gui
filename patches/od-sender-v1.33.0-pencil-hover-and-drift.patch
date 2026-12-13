@@ -1,0 +1,210 @@
+diff --git i/linux/crates/od-sender/src/backend/hyprland/display.rs w/linux/crates/od-sender/src/backend/hyprland/display.rs
+index d694745..54cb9b4 100644
+--- i/linux/crates/od-sender/src/backend/hyprland/display.rs
++++ w/linux/crates/od-sender/src/backend/hyprland/display.rs
+@@ -123,14 +123,11 @@ impl OutputControl for HyprlandOutput {
+     }
+ 
+     fn drift_probe(&mut self) -> Option<DriftProbe> {
+-        if self
++        let reloaded = self
+             .reloads
+             .as_ref()
+-            .is_some_and(|w| w.take_settled(RELOAD_SETTLE))
+-        {
+-            return Some(Box::new(|| Some("Hyprland config reloaded".into())));
+-        }
+-        if self.spec.is_none() || self.last_check.elapsed() < DRIFT_CHECK {
++            .is_some_and(|w| w.take_settled(RELOAD_SETTLE));
++        if self.spec.is_none() || (!reloaded && self.last_check.elapsed() < DRIFT_CHECK) {
+             return None;
+         }
+         self.last_check = Instant::now();
+diff --git i/linux/crates/od-sender/src/backend/mod.rs w/linux/crates/od-sender/src/backend/mod.rs
+index b6f1e8e..d3ccec0 100644
+--- i/linux/crates/od-sender/src/backend/mod.rs
++++ w/linux/crates/od-sender/src/backend/mod.rs
+@@ -20,7 +20,7 @@ use std::time::Instant;
+ 
+ use anyhow::{Result, bail};
+ use clap::ValueEnum;
+-use opendisplay_proto::control::{Pencil, Scroll, Touch};
++use opendisplay_proto::control::{Pencil, Proximity, Scroll, Touch};
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+ pub enum BackendId {
+@@ -426,8 +426,10 @@ pub type DriftProbe = Box<dyn FnOnce() -> Option<String> + Send>;
+ pub trait InputSink: Send {
+     fn touch(&mut self, t: &Touch);
+     fn scroll(&mut self, s: &Scroll);
+-    /// Pencil events are not mapped to the pointer yet; dropped.
+-    fn pencil(&mut self, _p: &Pencil) {}
++    /// Stylus input (`pencil`, pv 3). `hover` controls whether hover moves update the pointer.
++    fn pencil(&mut self, _p: &Pencil, _hover: bool) {}
++    /// Stylus proximity (`proximity`, pv 3).
++    fn proximity(&mut self, _p: &Proximity, _hover: bool) {}
+ }
+ 
+ #[cfg(test)]
+diff --git i/linux/crates/od-sender/src/main.rs w/linux/crates/od-sender/src/main.rs
+index 94fbba0..c9e7160 100644
+--- i/linux/crates/od-sender/src/main.rs
++++ w/linux/crates/od-sender/src/main.rs
+@@ -130,6 +130,9 @@ enum Cmd {
+         /// Same as `--cursor off`.
+         #[arg(long, conflicts_with = "cursor")]
+         no_cursor: bool,
++        /// Ignore Apple Pencil hover/proximity pointer moves (still clicks on contact).
++        #[arg(long)]
++        no_pencil_hover: bool,
+         /// Position of the virtual display: auto-right, auto-left, auto-up,
+         /// auto-down, or "x,y" [default: auto-right, or the config file's].
+         #[arg(long)]
+@@ -383,6 +386,7 @@ fn real_main() -> Result<i32> {
+             encoder,
+             cursor,
+             no_cursor,
++            no_pencil_hover,
+             position,
+             workspace,
+             keep_output,
+@@ -436,6 +440,7 @@ fn real_main() -> Result<i32> {
+                         } else {
+                             cursor.or(config.cursor).unwrap_or_default()
+                         },
++                        pencil_hover: !no_pencil_hover,
+                         position,
+                         workspace: eff.workspace.clone(),
+                         keep_output,
+diff --git i/linux/crates/od-sender/src/session.rs w/linux/crates/od-sender/src/session.rs
+index 43a9301..e8e8076 100644
+--- i/linux/crates/od-sender/src/session.rs
++++ w/linux/crates/od-sender/src/session.rs
+@@ -59,6 +59,8 @@ pub struct RunOptions {
+     pub encoder: crate::encoder::Backend,
+     /// How the cursor reaches the receiver.
+     pub cursor: CursorMode,
++    /// Move the pointer while the Apple Pencil hovers above the glass.
++    pub pencil_hover: bool,
+     /// Where the virtual output goes.
+     pub position: Position,
+     /// Workspace to show on the virtual output (`--workspace`).
+@@ -1285,10 +1287,14 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
+                     }
+                     SenderAction::Pencil(p) => {
+                         if let Some(i) = active.as_mut().and_then(|a| a.input.as_mut()) {
+-                            i.pencil(&p);
++                            i.pencil(&p, ropts.pencil_hover);
++                        }
++                    }
++                    SenderAction::Proximity(p) => {
++                        if let Some(i) = active.as_mut().and_then(|a| a.input.as_mut()) {
++                            i.proximity(&p, ropts.pencil_hover);
+                         }
+                     }
+-                    SenderAction::Proximity(_) => {}
+                     SenderAction::Stats(v) => info!("PHONE-STATS {v}"),
+                     SenderAction::ReceiverSleeping => info!("receiver sleeping"),
+                     SenderAction::ReceiverClosing => return Ok(SessionEnd::ReceiverClosed),
+diff --git i/linux/crates/od-sender/src/wayland/input.rs w/linux/crates/od-sender/src/wayland/input.rs
+index 8c790c7..cd5f6b8 100644
+--- i/linux/crates/od-sender/src/wayland/input.rs
++++ w/linux/crates/od-sender/src/wayland/input.rs
+@@ -8,7 +8,7 @@ use std::sync::mpsc;
+ use std::time::Instant;
+ 
+ use anyhow::{Context, Result, bail};
+-use opendisplay_proto::control::{Scroll, Touch, TouchPhase};
++use opendisplay_proto::control::{Pencil, PencilPhase, Proximity, Scroll, Touch, TouchPhase};
+ use tracing::{debug, warn};
+ 
+ use crate::backend::InputSink;
+@@ -25,6 +25,14 @@ const BTN_LEFT: u32 = 0x110;
+ enum InputCmd {
+     Touch(Touch),
+     Scroll(Scroll),
++    Pencil {
++        pencil: Pencil,
++        hover: bool,
++    },
++    Proximity {
++        proximity: Proximity,
++        hover: bool,
++    },
+     /// Move without pressing (used by the self-test).
+     Move {
+         x: f64,
+@@ -158,6 +166,20 @@ impl InputSink for InputInjector {
+     fn scroll(&mut self, s: &Scroll) {
+         self.send(InputCmd::Scroll(s.clone()));
+     }
++
++    fn pencil(&mut self, p: &Pencil, hover: bool) {
++        self.send(InputCmd::Pencil {
++            pencil: p.clone(),
++            hover,
++        });
++    }
++
++    fn proximity(&mut self, p: &Proximity, hover: bool) {
++        self.send(InputCmd::Proximity {
++            proximity: p.clone(),
++            hover,
++        });
++    }
+ }
+ 
+ impl Drop for InputInjector {
+@@ -229,6 +251,52 @@ fn injector_thread(
+                 pointer.motion_absolute(time(start), ax, ay, xe, ye);
+                 pointer.frame();
+             }
++            InputCmd::Pencil { pencil: p, hover } => match p.phase {
++                PencilPhase::Down => {
++                    let (ax, ay) = to_abs(p.x, p.y);
++                    pointer.motion_absolute(time(start), ax, ay, xe, ye);
++                    pointer.frame();
++                    if !pressed {
++                        pointer.button(time(start), BTN_LEFT, wl_pointer::ButtonState::Pressed);
++                        pointer.frame();
++                        pressed = true;
++                    }
++                }
++                PencilPhase::Up => {
++                    let (ax, ay) = to_abs(p.x, p.y);
++                    pointer.motion_absolute(time(start), ax, ay, xe, ye);
++                    pointer.frame();
++                    if pressed {
++                        pointer.button(time(start), BTN_LEFT, wl_pointer::ButtonState::Released);
++                        pointer.frame();
++                        pressed = false;
++                    }
++                }
++                PencilPhase::Move => {
++                    if pressed || hover {
++                        let (ax, ay) = to_abs(p.x, p.y);
++                        pointer.motion_absolute(time(start), ax, ay, xe, ye);
++                        pointer.frame();
++                    }
++                }
++                PencilPhase::Hover => {
++                    if hover {
++                        let (ax, ay) = to_abs(p.x, p.y);
++                        pointer.motion_absolute(time(start), ax, ay, xe, ye);
++                        pointer.frame();
++                    }
++                }
++            },
++            InputCmd::Proximity {
++                proximity: p,
++                hover,
++            } => {
++                if hover && p.entering {
++                    let (ax, ay) = to_abs(p.x, p.y);
++                    pointer.motion_absolute(time(start), ax, ay, xe, ye);
++                    pointer.frame();
++                }
++            }
+             InputCmd::Touch(t) => {
+                 let (ax, ay) = to_abs(t.x, t.y);
+                 pointer.motion_absolute(time(start), ax, ay, xe, ye);
